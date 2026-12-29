@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: udnmatch
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: TRUST_PROXY
+        value: "true"
+      - key: DATABASE_PATH
+        value: /app/data/udnmatch.db
+      - key: ENABLE_DEMO_PROFILES
+        value: "false"
+      - key: ALLOW_DEV_OTP
+        value: "false"
+      # Render Free chặn cổng SMTP 465/587 -> dùng Brevo REST API qua HTTPS 443 (miễn phí 300 mail/ngày, không cần mua tên miền)
+      - key: MAIL_FROM
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
