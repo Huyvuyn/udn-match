@@ -17,6 +17,7 @@ interface AuthGateScreenProps {
   schools: UdnSchool[];
   activeNow: number;
   totalStudents: number;
+  onBackToCover?: () => void;
   onAuthenticated: (state: BootstrapPayload, isNewAccount: boolean) => void;
   onOpenPrivacy: () => void;
 }
@@ -35,6 +36,7 @@ export function AuthGateScreen({
   schools,
   activeNow,
   totalStudents,
+  onBackToCover,
   onAuthenticated,
   onOpenPrivacy
 }: AuthGateScreenProps) {
@@ -50,6 +52,7 @@ export function AuthGateScreen({
   const [gender, setGender] = useState<GenderType>('male');
   const [major, setMajor] = useState('');
   const [intent, setIntent] = useState<IntentType>('both');
+  const [avatarDataUrl, setAvatarDataUrl] = useState<string | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -119,6 +122,20 @@ export function AuthGateScreen({
     }
   };
 
+  const handleAvatarPick = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) {
+      setError('Ảnh đại diện cần nhỏ hơn 5MB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') setAvatarDataUrl(reader.result);
+    };
+    reader.readAsDataURL(file);
+  };
+
   const handleVerifyOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!otpMeta) return;
@@ -147,7 +164,8 @@ export function AuthGateScreen({
               age: Number(age) || 20,
               gender,
               major: major.trim(),
-              intent
+              intent,
+              ...(avatarDataUrl ? { avatar: avatarDataUrl } : {})
             })
       });
       onAuthenticated(res.state, res.isNewAccount);
@@ -170,7 +188,12 @@ export function AuthGateScreen({
       <div className="noir-phone auth-phone">
         {/* Top Architectural Header */}
         <header className="noir-topbar">
-          <div className="noir-brand-btn">
+          <button
+            type="button"
+            className="noir-brand-btn"
+            onClick={() => onBackToCover?.()}
+            title="Quay lại trang bìa Liquid"
+          >
             <span className="noir-wordmark">
               <span className="i">u</span>
               <span>d</span>
@@ -182,12 +205,19 @@ export function AuthGateScreen({
               <span>h</span>
             </span>
             <span className="noir-campus-pill">ĐHĐN</span>
-          </div>
+          </button>
 
-          <span className="auth-live-pill">
-            <span className="sl-online-dot" aria-hidden="true" />
-            {activeNow} SV online
-          </span>
+          <div className="noir-top-actions">
+            {onBackToCover && (
+              <button type="button" className="noir-mini-btn" onClick={onBackToCover}>
+                ← Bìa
+              </button>
+            )}
+            <span className="auth-live-pill">
+              <span className="sl-online-dot" aria-hidden="true" />
+              {activeNow} SV
+            </span>
+          </div>
         </header>
 
         <main className="auth-body">
@@ -427,6 +457,22 @@ export function AuthGateScreen({
                       <Badge tone="success">Lần đầu tham gia</Badge>
                     </div>
 
+                    <div className="auth-avatar-upload-row">
+                      <img
+                        src={avatarDataUrl || '/assets/avatars/me-default.svg'}
+                        alt="Ảnh đại diện"
+                        className="auth-avatar-preview"
+                      />
+                      <div className="auth-avatar-copy">
+                        <strong>Ảnh thật của bạn (tùy chọn)</strong>
+                        <span>Tải lên để xuất hiện trên thẻ vuốt & màn hình bìa Liquid</span>
+                      </div>
+                      <label className="auth-avatar-pick-btn">
+                        {avatarDataUrl ? 'Đổi ảnh' : 'Chọn ảnh'}
+                        <input type="file" accept="image/*" hidden onChange={handleAvatarPick} />
+                      </label>
+                    </div>
+
                     <div className="form-2col">
                       <TextField
                         label="Tên hiển thị"
@@ -444,6 +490,22 @@ export function AuthGateScreen({
                         onChange={(e) => setAge(e.target.value)}
                         required
                       />
+                    </div>
+
+                    <div className="auth-avatar-upload-row">
+                      <img
+                        src={avatarDataUrl || '/assets/avatars/me-default.svg'}
+                        alt="Ảnh đại diện"
+                        className="auth-avatar-preview"
+                      />
+                      <div className="auth-avatar-copy">
+                        <strong>Ảnh thật của bạn (tùy chọn)</strong>
+                        <span>Tải lên để xuất hiện trên thẻ vuốt & màn hình bìa Liquid</span>
+                      </div>
+                      <label className="auth-avatar-pick-btn">
+                        {avatarDataUrl ? 'Đổi ảnh' : 'Chọn ảnh'}
+                        <input type="file" accept="image/*" hidden onChange={handleAvatarPick} />
+                      </label>
                     </div>
 
                     <div className="form-2col">

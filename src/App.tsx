@@ -48,6 +48,7 @@ import {
 import type {
   BootstrapPayload,
   ChatMessage,
+  CoverPhotoItem,
   DateInvitePayload,
   DiscoverFilters,
   FilterIntent,
@@ -59,13 +60,15 @@ import type {
 
 export function App() {
   const [authStatus, setAuthStatus] = useState<'checking' | 'unauthenticated' | 'authenticated'>('checking');
+  const [showAuthGate, setShowAuthGate] = useState(false);
   const [publicMeta, setPublicMeta] = useState<{
     schools: UdnSchool[];
+    coverPhotos: CoverPhotoItem[];
     activeNow: number;
     totalStudents: number;
-  }>({ schools: [], activeNow: 41, totalStudents: 158 });
+  }>({ schools: [], coverPhotos: [], activeNow: 1, totalStudents: 0 });
 
-  const [tab, setTab] = useState<TabView>('discover');
+  const [tab, setTab] = useState<TabView>('home');
   const [filters, setFilters] = useState<DiscoverFilters>({
     intent: 'all',
     school: 'ALL',
@@ -118,16 +121,18 @@ export function App() {
     }, 2400);
   }, []);
 
-  const resetToAuthGate = useCallback(async (message?: string) => {
+  const resetToAuthGate = useCallback(async (message?: string, openLogin = true) => {
     setData(null);
     setActiveMatchId(null);
     setActiveMessages([]);
     setAuthStatus('unauthenticated');
+    setShowAuthGate(openLogin);
     if (message) showToast(message);
     try {
       const pub = await fetchAuthSession();
       setPublicMeta({
         schools: pub.schools,
+        coverPhotos: pub.coverPhotos || [],
         activeNow: pub.stats.activeNow,
         totalStudents: pub.stats.totalStudents
       });
@@ -163,17 +168,20 @@ export function App() {
         if (!active) return;
         setPublicMeta({
           schools: session.schools,
+          coverPhotos: session.coverPhotos || [],
           activeNow: session.stats.activeNow,
           totalStudents: session.stats.totalStudents
         });
         if (session.authenticated) {
           setAuthStatus('authenticated');
+          setShowAuthGate(false);
           const loaded = await loadState(filters);
           if (loaded?.user.lookingForGender) {
             setFilters((prev) => ({ ...prev, gender: loaded.user.lookingForGender }));
           }
         } else {
           setAuthStatus('unauthenticated');
+          setShowAuthGate(false);
         }
       } catch {
         if (!active) return;
@@ -425,26 +433,51 @@ export function App() {
     );
   }
 
+  const liveCoverPhotos = data?.coverPhotos ?? publicMeta.coverPhotos;
+
   if (authStatus !== 'authenticated') {
     return (
       <>
-        <AuthGateScreen
-          schools={publicMeta.schools}
-          activeNow={publicMeta.activeNow}
-          totalStudents={publicMeta.totalStudents}
-          onOpenPrivacy={() => setPrivacyOpen(true)}
-          onAuthenticated={(state, isNew) => {
-            setData(state);
-            setFilters((prev) => ({ ...prev, gender: state.user.lookingForGender || 'all' }));
-            setAuthStatus('authenticated');
-            setTab('discover');
-            showToast(
-              isNew
-                ? `CHÀO MỪNG SV ${state.user.schoolCode} ĐẾN UDN MATCH ✓`
-                : `ĐÃ KHÔI PHỤC TÀI KHOẢN · ${state.user.name} (${state.user.schoolCode}) ✓`
-            );
-          }}
-        />
+        {!showAuthGate ? (
+          <HomeHeroScreen
+            authenticated={false}
+            coverPhotos={liveCoverPhotos}
+            schools={publicMeta.schools}
+            likesCount={0}
+            hangoutsCount={0}
+            unreadCount={0}
+            discoverCount={0}
+            activeNow={publicMeta.activeNow}
+            onEnterAuth={() => setShowAuthGate(true)}
+            onNavigate={() => setShowAuthGate(true)}
+            onQuickFilter={() => setShowAuthGate(true)}
+            onOpenFilters={() => setShowAuthGate(true)}
+          />
+        ) : (
+          <AuthGateScreen
+            schools={publicMeta.schools}
+            activeNow={publicMeta.activeNow}
+            totalStudents={publicMeta.totalStudents}
+            onBackToCover={() => setShowAuthGate(false)}
+            onOpenPrivacy={() => setPrivacyOpen(true)}
+            onAuthenticated={(state, isNew) => {
+              setData(state);
+              setPublicMeta((prev) => ({
+                ...prev,
+                coverPhotos: state.coverPhotos || prev.coverPhotos
+              }));
+              setFilters((prev) => ({ ...prev, gender: state.user.lookingForGender || 'all' }));
+              setAuthStatus('authenticated');
+              setShowAuthGate(false);
+              setTab('discover');
+              showToast(
+                isNew
+                  ? `CHÀO MỪNG SV ${state.user.schoolCode} ĐẾN UDN MATCH ✓`
+                  : `ĐÃ KHÔI PHỤC TÀI KHOẢN · ${state.user.name} (${state.user.schoolCode}) ✓`
+              );
+            }}
+          />
+        )}
         <PrivacyPolicyDialog open={privacyOpen} onOpenChange={setPrivacyOpen} />
         {toasts.length > 0 && (
           <div className="noir-toast-wrap" aria-live="polite">
@@ -463,17 +496,20 @@ export function App() {
     <>
       {tab === 'home' ? (
         <HomeHeroScreen
-          profiles={data?.discovery || []}
+          authenticated
+          coverPhotos={liveCoverPhotos}
+          schools={data?.meta.schools || publicMeta.schools}
           likesCount={data?.likesYou.length ?? 0}
           hangoutsCount={data?.hangouts.length ?? 0}
           unreadCount={data?.stats.unreadMessages ?? 0}
-          activeNow={data?.stats.activeNow ?? 10}
+          discoverCount={data?.discovery.length ?? 0}
+          activeNow={data?.stats.activeNow ?? publicMeta.activeNow}
           userEmail={data?.user.studentEmail}
           onLogout={handleLogout}
+          onEnterAuth={() => setTab('discover')}
           onNavigate={(next) => setTab(next)}
           onQuickFilter={handleQuickFilter}
           onOpenFilters={() => setFilterOpen(true)}
-          onOpenProfile={setDetailProfile}
         />
       ) : (
         <div className="noir-stage">

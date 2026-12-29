@@ -7,6 +7,7 @@ import { TextArea } from './ui/text-area-clean';
 import { Select } from './ui/select-clean';
 import { TagInput } from './ui/tag-input-clean';
 import { TipsPanel } from './ui/tips-panel-clean';
+import { Switch } from './ui/switch-clean';
 import { AlertDialog } from './ui/dialog-clean';
 import { LogoutIcon, ShieldCheckIcon, TrashIcon } from '../lib/icons';
 import type { CurrentUser, GenderFilter, GenderType, IntentType, UdnSchool } from '../lib/types';
@@ -45,6 +46,7 @@ export function ProfileScreen({
   const [lookingForGender, setLookingForGender] = useState<GenderFilter>(user.lookingForGender);
   const [bio, setBio] = useState(user.bio || '');
   const [interests, setInterests] = useState<string[]>(user.interests || []);
+  const [showOnCover, setShowOnCover] = useState<boolean>(user.showOnCover !== false);
   const [pendingAvatar, setPendingAvatar] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -60,6 +62,7 @@ export function ProfileScreen({
     setLookingForGender(user.lookingForGender);
     setBio(user.bio || '');
     setInterests(user.interests || []);
+    setShowOnCover(user.showOnCover !== false);
   }, [user]);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -101,6 +104,7 @@ export function ProfileScreen({
         lookingForGender,
         bio: bio.trim(),
         interests,
+        showOnCover,
         onboardingCompleted: true
       };
       if (pendingAvatar) payload.avatar = pendingAvatar;
@@ -327,6 +331,15 @@ export function ProfileScreen({
                     </button>
                   );
                 })}
+              </div>
+
+              <div className="profile-cover-toggle">
+                <Switch
+                  checked={showOnCover}
+                  onChange={(e) => setShowOnCover(e.target.checked)}
+                  label="Hiển thị ảnh đại diện trên màn hình bìa Liquid"
+                  description="Ảnh thật bạn tải lên sẽ trôi nhẹ cùng ảnh sinh viên ĐHĐN khác trên trang đầu."
+                />
               </div>
             </div>
           </CardContent>

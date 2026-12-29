@@ -58,6 +58,7 @@ export function verifyStudentOtp(payload: {
   major?: string;
   cohort?: string;
   intent?: IntentType;
+  avatar?: string;
 }): Promise<{ ok: boolean; isNewAccount: boolean; user: CurrentUser; state: BootstrapPayload }> {
   return apiRequest('/api/auth/verify-otp', {
     method: 'POST',

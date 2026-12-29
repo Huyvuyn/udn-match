@@ -15,6 +15,8 @@ import {
   revokeSessionToken,
   deleteUserAccountPermanently,
   getUploadById,
+  getPublicCoverPhotos,
+  isPublicCoverUpload,
   updateUserProfile,
   recordSwipe,
   rewindLastPass,
@@ -254,10 +256,11 @@ async function handleApi(req, res, parsedUrl) {
      PUBLIC AUTH ENDPOINTS (Strictly enforce official ĐHĐN university emails)
      -------------------------------------------------------------------------- */
 
-  // A1. Check current session & public school metadata (no student profile leak!)
+  // A1. Check current session & public school metadata + real users' opt-in cover photos (no AI portraits!)
   if (method === 'GET' && pathname === '/api/auth/me') {
     const user = getUserBySessionToken(sessionToken);
     const pub = getPublicAuthSummary();
+    const coverPhotos = getPublicCoverPhotos(12);
     if (!user) {
       const headers = sessionToken ? { 'Set-Cookie': clearSessionCookie(req) } : {};
       return sendJson(
@@ -268,6 +271,7 @@ async function handleApi(req, res, parsedUrl) {
           user: null,
           schools: pub.schools,
           stats: pub.stats,
+          coverPhotos,
           mailer: getActiveMailProvider(),
           isProduction: IS_PRODUCTION
         },
@@ -280,9 +284,38 @@ async function handleApi(req, res, parsedUrl) {
       user,
       schools: pub.schools,
       stats: pub.stats,
+      coverPhotos,
       mailer: getActiveMailProvider(),
       isProduction: IS_PRODUCTION
     });
+  }
+
+  // A1b. Serve DB-stored student avatar images:
+  // - Authenticated ĐHĐN students can view all student avatars
+  // - Unauthenticated visitors on the landing Hero can ONLY view avatars explicitly opted into show_on_cover = 1
+  const uploadHit = pathname.match(/^\/api\/uploads\/([a-zA-Z0-9_-]+)$/);
+  if (uploadHit && method === 'GET') {
+    const uploadId = uploadHit[1];
+    const loggedInUser = getUserBySessionToken(sessionToken);
+    if (!loggedInUser && !isPublicCoverUpload(uploadId)) {
+      return sendJson(res, 401, {
+        error: 'Vui lòng đăng nhập bằng email sinh viên ĐH Đà Nẵng để xem ảnh này.',
+        requireAuth: true
+      });
+    }
+    const upload = getUploadById(uploadId);
+    if (!upload) {
+      res.writeHead(404, getSecurityHeaders(false));
+      res.end('Not found');
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': upload.mime_type,
+      'Cache-Control': loggedInUser ? 'private, max-age=86400' : 'public, max-age=300',
+      ...getSecurityHeaders(false)
+    });
+    res.end(Buffer.from(upload.data));
+    return;
   }
 
   // A2. Request 6-digit OTP to an official ĐHĐN student email (Rate-limited!)
@@ -365,7 +398,8 @@ async function handleApi(req, res, parsedUrl) {
       gender: body.gender,
       major: body.major,
       cohort: body.cohort,
-      intent: body.intent
+      intent: body.intent,
+      avatar: body.avatar
     });
 
     if (!result.ok) {
@@ -419,24 +453,6 @@ async function handleApi(req, res, parsedUrl) {
         { 'Retry-After': String(writeLimit.retryAfterSec) }
       );
     }
-  }
-
-  // P0. Protected DB-stored student avatar images (authenticated ĐHĐN students only!)
-  const uploadHit = pathname.match(/^\/api\/uploads\/([a-zA-Z0-9_-]+)$/);
-  if (uploadHit && method === 'GET') {
-    const upload = getUploadById(uploadHit[1]);
-    if (!upload) {
-      res.writeHead(404, getSecurityHeaders(false));
-      res.end('Not found');
-      return;
-    }
-    res.writeHead(200, {
-      'Content-Type': upload.mime_type,
-      'Cache-Control': 'private, max-age=86400',
-      ...getSecurityHeaders(false)
-    });
-    res.end(Buffer.from(upload.data));
-    return;
   }
 
   // P1. Real-Time Server-Sent Events (SSE) stream for live matches, likes, chat & typing

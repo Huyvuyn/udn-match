@@ -16,10 +16,19 @@ export interface UdnSchool {
   bg: string;
 }
 
+export interface CoverPhotoItem {
+  id: string;
+  avatar: string;
+  schoolCode: string;
+  schoolName: string;
+  schoolColor: string;
+}
+
 export interface AuthSessionPayload {
   authenticated: boolean;
   user: CurrentUser | null;
   schools: UdnSchool[];
+  coverPhotos: CoverPhotoItem[];
   stats: {
     totalStudents: number;
     activeNow: number;
@@ -110,6 +119,7 @@ export interface CurrentUser {
   interests: string[];
   prompts: ProfilePrompt[];
   onboardingCompleted: boolean;
+  showOnCover?: boolean;
 }
 
 export interface DateInvitePayload {
@@ -171,6 +181,7 @@ export interface BootstrapPayload {
     icebreakers: string[];
   };
   user: CurrentUser;
+  coverPhotos?: CoverPhotoItem[];
   discovery: StudentProfile[];
   likesYou: StudentProfile[];
   matches: MatchItem[];

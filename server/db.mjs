@@ -129,6 +129,7 @@ function rowToUser(row) {
     interests: safeJsonParse(row.interests_json, []),
     prompts: safeJsonParse(row.prompts_json, []),
     onboardingCompleted: Boolean(row.onboarding_completed),
+    showOnCover: row.show_on_cover === undefined ? true : Boolean(row.show_on_cover),
     isSeed: Boolean(row.is_seed),
     lastActiveAt: row.last_active_at || row.created_at
   };
@@ -166,6 +167,7 @@ export function getDb() {
       interests_json TEXT NOT NULL DEFAULT '[]',
       prompts_json TEXT NOT NULL DEFAULT '[]',
       onboarding_completed INTEGER NOT NULL DEFAULT 1,
+      show_on_cover INTEGER NOT NULL DEFAULT 1,
       is_seed INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL,
       last_active_at INTEGER NOT NULL
@@ -282,6 +284,12 @@ export function getDb() {
   `);
 
   dbInstance = db;
+  // Safe additive migration for existing SQLite databases created before show_on_cover
+  try {
+    db.exec('ALTER TABLE users ADD COLUMN show_on_cover INTEGER NOT NULL DEFAULT 1;');
+  } catch {
+    // Column already exists
+  }
   seedDemoRecordsIfEnabled(db);
   migrateLegacyJsonIfNeeded(db);
   return dbInstance;
@@ -611,6 +619,17 @@ export function verifyOtpChallengeAndCreateSession(rawEmail, rawCode, profileSet
     );
 
     existingRow = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+    if (typeof profileSetup.avatar === 'string' && profileSetup.avatar.startsWith('data:image/')) {
+      try {
+        const savedAvatar = saveAvatarToDb(userId, profileSetup.avatar);
+        if (savedAvatar) {
+          db.prepare('UPDATE users SET avatar = ? WHERE id = ?').run(savedAvatar, userId);
+          existingRow = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+        }
+      } catch {
+        // Keep default avatar if upload exceeds size limit
+      }
+    }
     seedStarterMatchForNewDemoUser(db, rowToUser(existingRow));
   } else {
     db.prepare('UPDATE users SET last_active_at = ?, verified = 1 WHERE id = ?').run(now, existingRow.id);
@@ -633,6 +652,48 @@ export function verifyOtpChallengeAndCreateSession(rawEmail, rawCode, profileSet
     user: rowToUser(existingRow),
     isNewAccount
   };
+}
+
+/**
+ * Returns ONLY real registered students' uploaded photos who opted into the public cover showcase.
+ * Never returns AI seed portraits, emails, or personal bios.
+ */
+export function getPublicCoverPhotos(limit = 12) {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT id, avatar, school_code
+       FROM users
+       WHERE is_seed = 0
+         AND show_on_cover = 1
+         AND avatar LIKE '/api/uploads/%'
+       ORDER BY last_active_at DESC
+       LIMIT ?`
+    )
+    .all(limit);
+
+  return rows.map((r) => {
+    const school = getSchoolByCode(r.school_code);
+    return {
+      id: r.id,
+      avatar: r.avatar,
+      schoolCode: r.school_code,
+      schoolName: school.name,
+      schoolColor: school.color
+    };
+  });
+}
+
+export function isPublicCoverUpload(uploadId) {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT 1 FROM users u
+       JOIN uploads up ON up.user_id = u.id
+       WHERE up.id = ? AND u.is_seed = 0 AND u.show_on_cover = 1 AND u.avatar = ?`
+    )
+    .get(uploadId, `/api/uploads/${uploadId}`);
+  return Boolean(row);
 }
 
 export function getUserBySessionToken(rawToken) {
@@ -733,12 +794,14 @@ export function updateUserProfile(userId, body) {
   }
 
   const nextOnboarding = body.onboardingCompleted === true ? 1 : current.onboardingCompleted ? 1 : 0;
+  const nextShowOnCover =
+    typeof body.showOnCover === 'boolean' ? (body.showOnCover ? 1 : 0) : current.showOnCover ? 1 : 0;
 
   db.prepare(`
     UPDATE users SET
       name = ?, age = ?, gender = ?, looking_for_gender = ?, major = ?, cohort = ?,
       area = ?, intent = ?, avatar = ?, mbti = ?, zodiac = ?, bio = ?, looking_for = ?,
-      interests_json = ?, prompts_json = ?, onboarding_completed = ?, last_active_at = ?
+      interests_json = ?, prompts_json = ?, onboarding_completed = ?, show_on_cover = ?, last_active_at = ?
     WHERE id = ?
   `).run(
     nextName,
@@ -757,6 +820,7 @@ export function updateUserProfile(userId, body) {
     JSON.stringify(nextInterests),
     JSON.stringify(nextPrompts),
     nextOnboarding,
+    nextShowOnCover,
     Date.now(),
     userId
   );
@@ -1452,6 +1516,7 @@ export function getBootstrapPayload(userId, filters = {}) {
       icebreakers: DANANG_ICEBREAKERS
     },
     user,
+    coverPhotos: getPublicCoverPhotos(12),
     discovery,
     likesYou,
     matches,
