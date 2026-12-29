@@ -35,7 +35,7 @@ precision highp float; in vec2 p; in float k; out vec4 o;
 void main(){
   float r = length(p), a = atan(p.y, p.x);
   r *= 1.0 + 0.07 * sin(a * 3.0) + 0.05 * sin(a * 5.0 + 1.7);
-  float ring = smoothstep(1.0, 0.48, r) * mix(0.45, 1.0, smoothstep(0.0, 0.55, r));
+  float ring = smoothstep(1.0, 0.5, r) * mix(0.45, 1.0, smoothstep(0.0, 0.55, r));
   o = vec4(ring * k, 0.0, 0.0, 1.0);
 }`;
 
@@ -46,18 +46,40 @@ void main(){
   gl_Position = vec4(q, 0.0, 1.0);
 }`;
 
-// Always-active WebGL2 Liquid Displacement Shader:
-// 1) Warps concentric architectural rings, crosshairs & dark liquid-glass caustics even with 0 photos
-// 2) Seamlessly warps & drifts real registered users' uploaded photos when present (ZERO AI images)
+// Pure slhtte WebGL2 Liquid Displacement Shader:
+// - Pure pitch-black #000 backdrop (ZERO colored fog/smudge)
+// - Crisp 1px white dashed architectural rings & axes that physically bend with the exact slhtte ripple field
+// - Drifting full-color real user photos (rendered ONLY when real users have uploaded photos; ZERO AI images)
 const FS_SCENE = `#version 300 es
 precision highp float; in vec2 uv; out vec4 o;
 uniform sampler2D field, t0, t1, t2, t3, t4, t5;
 uniform vec2 size;
+uniform vec2 guideCenter;
+uniform float guideScale;
+uniform vec2 levelY;
 uniform vec4 stage;
 uniform vec4 box[6];
 uniform float ratio[6];
 uniform float amount;
-uniform float time;
+
+float dashMask(float distPx){
+  float m = mod(distPx, 10.5);
+  return smoothstep(0.0, 0.65, m) * (1.0 - smoothstep(6.0, 6.65, m));
+}
+
+float circleDash(float ang, float radius){
+  float circ = 6.2831853 * max(radius, 1.0);
+  float count = max(8.0, floor(circ / 10.5 + 0.5));
+  float period = circ / count;
+  float m = mod((ang + 3.14159265) * radius, period);
+  float onLen = period * 0.5714;
+  return smoothstep(0.0, 0.65, m) * (1.0 - smoothstep(onLen, onLen + 0.65, m));
+}
+
+float hairline(float distPx){
+  float w = max(fwidth(distPx), 0.5);
+  return 1.0 - smoothstep(0.35, 0.35 + w, distPx);
+}
 
 vec4 sampleCard(sampler2D t, vec4 b, float img, vec2 p, vec2 dx, vec2 dy){
   if (b.z <= 1.0 || b.w <= 1.0) return vec4(0.0);
@@ -78,47 +100,10 @@ void main(){
   float v = texture(field, vec2(uv.x, 1.0 - uv.y)).r;
   float a = v * 6.2831853;
   vec2 rawPos = uv * size;
-  vec2 disp = vec2(sin(a), cos(a)) * v * amount;
-  vec2 p = rawPos + disp;
+  vec2 p = rawPos + vec2(sin(a), cos(a)) * v * amount;
   vec2 dx = dFdx(p), dy = dFdy(p);
 
-  // 1. Always-active liquid obsidian architectural field (bends & flows with every ripple!)
-  vec2 center = vec2(size.x * 0.5, size.y * 0.455);
-  float uScale = min(size.x, size.y);
-  vec2 q = p - center;
-  float rad = length(q);
-  float ang = atan(q.y, q.x);
-
-  // Concentric dashed architectural orbits that physically warp like liquid
-  float r1 = uScale * 0.36;
-  float r2 = uScale * 0.55;
-  float r3 = uScale * 0.76;
-  float ring1 = smoothstep(1.6, 0.35, abs(rad - r1)) * smoothstep(-0.15, 0.15, sin(ang * 38.0 + time * 0.08)) * 0.44;
-  float ring2 = smoothstep(1.5, 0.35, abs(rad - r2)) * smoothstep(-0.15, 0.15, sin(ang * 54.0 - time * 0.05)) * 0.28;
-  float ring3 = smoothstep(1.4, 0.35, abs(rad - r3)) * smoothstep(-0.15, 0.15, sin(ang * 72.0)) * 0.18;
-
-  // Warped architectural crosshair & diagonal guidelines
-  float axV = smoothstep(1.2, 0.2, abs(q.x)) * smoothstep(-0.15, 0.15, sin(q.y * 0.18)) * 0.18;
-  float axH = smoothstep(1.2, 0.2, abs(q.y)) * smoothstep(-0.15, 0.15, sin(q.x * 0.18)) * 0.14;
-  float d1 = smoothstep(1.2, 0.2, abs(q.x - q.y) * 0.7071) * smoothstep(-0.15, 0.15, sin((q.x + q.y) * 0.12)) * 0.14;
-  float d2 = smoothstep(1.2, 0.2, abs(q.x + q.y) * 0.7071) * smoothstep(-0.15, 0.15, sin((q.x - q.y) * 0.12)) * 0.14;
-
-  // Subtle dark liquid silk ambient caustic waves + crisp specular wave crests on touch/sweep
-  float silk = sin(q.x * 0.014 + time * 0.55 + v * 5.0) * cos(q.y * 0.014 - time * 0.42 + v * 4.0);
-  float silkGlow = smoothstep(0.35, 1.0, silk) * 0.065;
-
-  vec2 gradV = vec2(dFdx(v), dFdy(v)) * 42.0;
-  float crest = clamp(length(gradV), 0.0, 1.0);
-  float rippleHighlight = pow(crest, 1.2) * 0.62 + smoothstep(0.03, 0.65, v) * 0.22;
-  vec3 liquidTint = mix(vec3(0.86, 0.90, 1.0), vec3(1.0, 0.24, 0.39), smoothstep(0.12, 0.68, v));
-
-  // Subtle radial obsidian depth behind udnmatch wordmark
-  float coreGlow = exp(-rad * rad / max(1.0, (uScale * 0.58) * (uScale * 0.58))) * 0.09;
-  vec3 bg = vec3(ring1 + ring2 + ring3 + axV + axH + d1 + d2)
-          + vec3(0.32, 0.08, 0.14) * (coreGlow + silkGlow)
-          + liquidTint * rippleHighlight * 0.48;
-
-  // 2. Drifting real user photos (rendered over liquid field when real users have uploaded photos)
+  // 1. Drifting real user photos on pure #000000 pitch black
   vec4 c0 = sampleCard(t0, box[0], ratio[0], p, dx, dy);
   vec4 c1 = sampleCard(t1, box[1], ratio[1], p, dx, dy);
   vec4 c2 = sampleCard(t2, box[2], ratio[2], p, dx, dy);
@@ -128,15 +113,35 @@ void main(){
 
   vec3 photoCol = c0.rgb + c1.rgb + c2.rgb + c3.rgb + c4.rgb + c5.rgb;
   float photoAlpha = clamp(c0.a + c1.a + c2.a + c3.a + c4.a + c5.a, 0.0, 1.0);
-
   float fadeX = smoothstep(stage.x, stage.x + 28.0, rawPos.x)
               * smoothstep(stage.x + stage.z, stage.x + stage.z - 28.0, rawPos.x);
   float fadeY = smoothstep(stage.y, stage.y + 44.0, rawPos.y)
               * smoothstep(stage.y + stage.w, stage.y + stage.w - 44.0, rawPos.y);
-  float stagedAlpha = photoAlpha * fadeX * fadeY;
+  vec3 col = photoCol * (fadeX * fadeY);
 
-  vec3 finalCol = mix(bg, photoCol + liquidTint * rippleHighlight * 0.12, stagedAlpha);
-  o = vec4(finalCol, 1.0);
+  // 2. Crisp pure-white slhtte dashed circles, axes & wordmark levels displaced cleanly by the liquid field (ZERO fog/red tint)
+  vec2 q = p - guideCenter;
+  float rPx = length(q);
+  float ang = atan(q.y, q.x);
+  float rInner = 507.0 * guideScale;
+  float rOuter = 680.0 * guideScale;
+
+  float gInner = hairline(abs(rPx - rInner)) * circleDash(ang, rInner) * 0.48;
+  float gOuter = hairline(abs(rPx - rOuter)) * circleDash(ang, rOuter) * 0.24;
+  float gVert  = hairline(abs(q.x)) * dashMask(q.y) * 0.18;
+  float gDiag1 = hairline(abs(q.x - q.y) * 0.70710678) * dashMask((q.x + q.y) * 0.70710678) * 0.18;
+  float gDiag2 = hairline(abs(q.x + q.y) * 0.70710678) * dashMask((q.x - q.y) * 0.70710678) * 0.18;
+  float gLvl1  = levelY.x > 0.0 ? hairline(abs(p.y - levelY.x)) * dashMask(p.x) * 0.15 : 0.0;
+  float gLvl2  = levelY.y > 0.0 ? hairline(abs(p.y - levelY.y)) * dashMask(p.x) * 0.15 : 0.0;
+
+  float guideAlpha = clamp(
+    max(max(gInner, gOuter), max(max(gVert, max(gDiag1, gDiag2)), max(gLvl1, gLvl2))),
+    0.0,
+    0.52
+  );
+  col = mix(col, vec3(1.0), guideAlpha);
+
+  o = vec4(col, 1.0);
 }`;
 
 function loadImage(src: string): Promise<HTMLImageElement | null> {
@@ -180,7 +185,7 @@ export function HomeHeroScreen({
   const guidesRef = useRef<SVGSVGElement>(null);
   const linesRef = useRef<SVGPathElement>(null);
 
-  // Strictly REAL uploaded student photos only — when none exist yet, 0 photos draw while WebGL2 liquid keeps rippling!
+  // Strictly REAL uploaded student photos only — when none exist yet, 0 photos draw while pure slhtte liquid ripples the crisp architectural lines!
   const realPhotos = useMemo(() => coverPhotos.slice(0, SLOT_COUNT), [coverPhotos]);
   const photosKey = realPhotos.map((p) => p.avatar).join('|');
 
@@ -192,11 +197,14 @@ export function HomeHeroScreen({
     const still = window.matchMedia('(prefers-reduced-motion: reduce)');
     const probe = document.createElement('canvas').getContext('2d');
 
+    let levelTopY = -1;
+    let levelBaseY = -1;
+
     const placeLines = () => {
       const word = wordRef.current;
       const guides = guidesRef.current;
       const lines = linesRef.current;
-      if (!word || !guides || !lines || !probe) return;
+      if (!word || !guides || !probe) return;
       const refGlyph = word.children[1] as HTMLElement | undefined;
       if (!refGlyph) return;
       const box = refGlyph.getBoundingClientRect();
@@ -207,20 +215,26 @@ export function HomeHeroScreen({
       const desc = m.fontBoundingBoxDescent ?? size * 0.22;
       const xAsc = m.actualBoundingBoxAscent ?? size * 0.52;
       const base = box.top + box.height / 2 + (asc - desc) / 2;
-      const g = guides.getBoundingClientRect();
-      if (!g.height) return;
-      const k = 900 / g.height;
-      const y = (v: number) => ((v - g.top) * k).toFixed(1);
-      lines.setAttribute('d', `M-2000 ${y(base - xAsc)}H3440M-2000 ${y(base)}H3440`);
+      const hRect = hero.getBoundingClientRect();
+      levelTopY = base - xAsc - hRect.top;
+      levelBaseY = base - hRect.top;
+      if (lines) {
+        const g = guides.getBoundingClientRect();
+        if (!g.height) return;
+        const k = 900 / g.height;
+        const y = (v: number) => ((v - g.top) * k).toFixed(1);
+        lines.setAttribute('d', `M-2000 ${y(base - xAsc)}H3440M-2000 ${y(base)}H3440`);
+      }
     };
 
-    const LIFE = 2.8;
-    const FADE = 0.42;
-    const GROW = 0.92;
+    // Exact slhtte physical constants
+    const LIFE = 2.6;
+    const FADE = 0.33;
+    const GROW = 0.9;
     const D0 = 190;
     const D1 = 600;
     const MAX = 160;
-    const AMOUNT = 140;
+    const AMOUNT = 150;
 
     let gl: WebGL2RenderingContext | null = null;
     let ready = false;
@@ -232,9 +246,8 @@ export function HomeHeroScreen({
     let spin = 0;
     let raf = 0;
     let ripples: { x: number; y: number; t: number; a: number; s: number }[] = [];
-    let lastAmbientSweep = 0;
     let sweep = 0;
-    const SWEEP_MS = 1350;
+    const SWEEP_MS = 1300;
 
     let rip: { p: WebGLProgram; u: (n: string) => WebGLUniformLocation | null } | null = null;
     let scn: { p: WebGLProgram; u: (n: string) => WebGLUniformLocation | null } | null = null;
@@ -419,7 +432,7 @@ export function HomeHeroScreen({
     const startTime = performance.now();
 
     const draw = (now: number) => {
-      if (!gl || !rip || !scn || !fbo || !data || !inst || !vaoR || !vaoS) return;
+      if (!gl || !rip || !scn || !fbo || !data || !inst || !vaoR || !vaoS) return 0;
       const elapsedSec = (now - startTime) / 1000;
       const { stage, boxes } = computeStageAndBoxes(elapsedSec);
 
@@ -459,9 +472,9 @@ export function HomeHeroScreen({
       gl.useProgram(scn.p);
       gl.uniform4f(scn.u('stage'), stage[0], stage[1], stage[2], stage[3]);
       gl.uniform4fv(scn.u('box'), boxes);
-      gl.uniform1f(scn.u('time'), elapsedSec);
       gl.bindVertexArray(vaoS);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      return n;
     };
 
     const resize = () => {
@@ -470,7 +483,14 @@ export function HomeHeroScreen({
       W = r.width;
       H = r.height;
       placeLines();
-      scale = Math.min(1.6, Math.max(0.45, Math.min(W, H) / 520));
+
+      const portrait = H >= W;
+      const guidesEl = guidesRef.current;
+      const gRect = guidesEl ? guidesEl.getBoundingClientRect() : null;
+      const gCenterX = gRect ? gRect.left - r.left + gRect.width / 2 : W / 2;
+      const gCenterY = gRect ? gRect.top - r.top + gRect.height / 2 : H / 2;
+      const gScale = gRect && gRect.width > 0 ? gRect.width / 1440 : portrait ? W / 880 : Math.min(W / 1440, H / 900);
+      scale = Math.min(1.8, Math.max(0.45, Math.min(W, H) / 500));
 
       if (!ready || !gl || !scn || !rip || !field || !fbo) return;
       const d = Math.min(window.devicePixelRatio || 1, 2, 3000 / Math.max(1, W));
@@ -498,6 +518,9 @@ export function HomeHeroScreen({
 
       gl.useProgram(scn.p);
       gl.uniform2f(scn.u('size'), W, H);
+      gl.uniform2f(scn.u('guideCenter'), gCenterX, gCenterY);
+      gl.uniform1f(scn.u('guideScale'), gScale);
+      gl.uniform2f(scn.u('levelY'), levelTopY, levelBaseY);
       gl.uniform1f(scn.u('amount'), AMOUNT * scale);
 
       gl.useProgram(rip.p);
@@ -510,45 +533,42 @@ export function HomeHeroScreen({
     let py = -99;
     let lastSpawn = -99;
 
-    const spawn = (x: number, y: number, now: number, strength = 0.54) => {
+    const spawn = (x: number, y: number, now: number) => {
       if (!ready || still.matches) return;
-      if (Math.hypot(x - px, y - py) <= 1 || now - lastSpawn < 16) return;
+      if (Math.hypot(x - px, y - py) <= 1 || now - lastSpawn < 15) return;
       px = x;
       py = y;
       lastSpawn = now;
-      spin += 2.3;
+      spin += 2.4;
       if (ripples.length >= MAX) ripples.shift();
-      ripples.push({ x, y, t: now, a: spin, s: strength });
+      ripples.push({ x, y, t: now, a: spin, s: 0.5 });
+      if (!raf) raf = requestAnimationFrame(tick);
     };
 
     const tick = (now: number) => {
       raf = 0;
       if (disposed || !ready) return;
 
-      // Ambient fluid wave sweeps diagonally across the rings & drifting photos every ~4.2s
-      if (!still.matches && now - lastAmbientSweep > 4200) {
-        lastAmbientSweep = now;
-        sweep = now;
-      }
       if (sweep) {
         const k = (now - sweep) / SWEEP_MS;
         if (k >= 1) sweep = 0;
         else if (k >= 0) {
-          const sx = W * (0.12 + 0.76 * k);
-          const sy = H * (0.32 + 0.34 * Math.sin(k * Math.PI));
-          spawn(sx, sy, now, 0.44);
+          const sx = W * (0.14 + 0.72 * k);
+          const sy = H * (0.28 + 0.42 * k + 0.08 * Math.sin(k * 6.28));
+          spawn(sx, sy, now);
         }
       }
 
-      draw(now);
-      if (!still.matches) {
+      const n = draw(now);
+      // Keep ticking at 60fps while photos drift OR while any ripples/opening sweep are active
+      if ((activeCount > 0 || n > 0 || sweep > 0) && !still.matches && !raf) {
         raf = requestAnimationFrame(tick);
       }
     };
 
     const at = (cx: number, cy: number) => {
       const r = hero.getBoundingClientRect();
-      spawn(cx - r.left, cy - r.top, performance.now(), 0.58);
+      spawn(cx - r.left, cy - r.top, performance.now());
     };
 
     const onPointerMove = (e: PointerEvent) => {
@@ -580,7 +600,6 @@ export function HomeHeroScreen({
         if (disposed) return;
         const validImgs = imgs.filter(Boolean) as HTMLImageElement[];
         try {
-          // ALWAYS initialize WebGL2 liquid shader even when validImgs.length === 0!
           ready = setup(validImgs);
         } catch {
           ready = false;
@@ -589,9 +608,8 @@ export function HomeHeroScreen({
         if (ready) {
           setWebglReady(true);
           canvas.classList.add('on');
-          // Trigger an immediate welcome liquid sweep right on page load!
-          lastAmbientSweep = performance.now() - 3900;
           if (!still.matches) {
+            sweep = performance.now() + 700;
             raf = requestAnimationFrame(tick);
           }
         }
@@ -649,7 +667,7 @@ export function HomeHeroScreen({
         </div>
       )}
 
-      {/* Always-Active Real-Time WebGL2 Interactive Liquid Shader (ripples architectural rings + drifting user photos!) */}
+      {/* Exact slhtte WebGL2 Liquid Displacement Layer (pure #000 black + crisp warped rings + drifting real user photos) */}
       <canvas
         ref={canvasRef}
         className="sl-liquid"
@@ -669,21 +687,16 @@ export function HomeHeroScreen({
         <span>h</span>
       </h1>
 
-      {/* Baseline SVG guides (full rings fallback only when WebGL2 is unavailable so liquid rings never double up) */}
-      <svg
-        className={`sl-guides ${webglReady ? 'webgl-active' : ''}`}
-        ref={guidesRef}
-        viewBox="0 0 1440 900"
-        aria-hidden="true"
-      >
+      {/* SVG guides: layout reference + fallback only when WebGL2 is unavailable */}
+      <svg className="sl-guides" ref={guidesRef} viewBox="0 0 1440 900" aria-hidden="true">
         {!webglReady && (
           <>
             <circle className="inner" cx="720" cy="450" r="507" />
             <circle className="outer" cx="720" cy="450" r="680" />
             <path className="axes" d="M720 -2000V2900M-1280 -1550L2720 2450M2720 -1550L-1280 2450" />
+            <path className="levels" ref={linesRef} d="" />
           </>
         )}
-        <path className="levels" ref={linesRef} d="" />
       </svg>
 
       {/* Top-Left Functional Navigation */}
