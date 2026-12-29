@@ -232,6 +232,7 @@ export async function deliverOtpEmail({ email, school, code }) {
           : {})
       },
       body: JSON.stringify({
+        secret: process.env.UDN_OTP_WEBHOOK_SECRET || undefined,
         to: email,
         schoolCode: school.code,
         schoolName: school.fullName,
@@ -244,6 +245,10 @@ export async function deliverOtpEmail({ email, school, code }) {
     });
     if (!resp.ok) {
       throw new Error(`Webhook gửi OTP trả về lỗi (${resp.status}).`);
+    }
+    const bodyResp = await resp.json().catch(() => null);
+    if (bodyResp && bodyResp.ok === false) {
+      throw new Error(bodyResp.error || 'Webhook gửi OTP từ chối yêu cầu.');
     }
     return { deliveryMode: 'email', provider: 'webhook' };
   }
