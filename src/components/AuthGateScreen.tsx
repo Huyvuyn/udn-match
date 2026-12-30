@@ -5,6 +5,7 @@ import { Select } from './ui/select-clean';
 import { TextField } from './ui/text-field-clean';
 import { LockIcon, MailIcon } from '../lib/icons';
 import { requestStudentOtp, verifyStudentOtp } from '../lib/api';
+import { compressAvatarFile } from '../lib/image';
 import type {
   BootstrapPayload,
   GenderType,
@@ -122,18 +123,16 @@ export function AuthGateScreen({
     }
   };
 
-  const handleAvatarPick = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleAvatarPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 5 * 1024 * 1024) {
-      setError('Ảnh đại diện cần nhỏ hơn 5MB.');
-      return;
+    setError(null);
+    try {
+      const compressed = await compressAvatarFile(file);
+      setAvatarDataUrl(compressed);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không thể xử lý ảnh đại diện.');
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') setAvatarDataUrl(reader.result);
-    };
-    reader.readAsDataURL(file);
   };
 
   const handleVerifyOtp = async (e: React.FormEvent) => {

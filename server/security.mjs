@@ -1,5 +1,7 @@
 const TRUST_PROXY =
-  process.env.TRUST_PROXY === 'true' || process.env.NODE_ENV === 'production';
+  process.env.TRUST_PROXY === 'true' ||
+  process.env.NODE_ENV === 'production' ||
+  Boolean(process.env.VERCEL);
 
 const buckets = new Map();
 

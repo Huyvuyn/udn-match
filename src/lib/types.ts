@@ -29,6 +29,7 @@ export interface AuthSessionPayload {
   user: CurrentUser | null;
   schools: UdnSchool[];
   coverPhotos: CoverPhotoItem[];
+  realtime?: 'sse' | 'poll';
   stats: {
     totalStudents: number;
     activeNow: number;

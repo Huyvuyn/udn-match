@@ -10,6 +10,7 @@ import { TipsPanel } from './ui/tips-panel-clean';
 import { Switch } from './ui/switch-clean';
 import { AlertDialog } from './ui/dialog-clean';
 import { LogoutIcon, ShieldCheckIcon, TrashIcon } from '../lib/icons';
+import { compressAvatarFile } from '../lib/image';
 import type { CurrentUser, GenderFilter, GenderType, IntentType, UdnSchool } from '../lib/types';
 
 interface ProfileScreenProps {
@@ -65,18 +66,15 @@ export function ProfileScreen({
     setShowOnCover(user.showOnCover !== false);
   }, [user]);
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 5 * 1024 * 1024) {
-      onToast('Vui lòng chọn ảnh nhỏ hơn 5MB.');
-      return;
+    try {
+      const compressed = await compressAvatarFile(file);
+      setPendingAvatar(compressed);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Không thể xử lý ảnh đại diện.');
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') setPendingAvatar(reader.result);
-    };
-    reader.readAsDataURL(file);
   };
 
   const toggleSuggestedInterest = (tag: string) => {

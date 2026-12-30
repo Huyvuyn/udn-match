@@ -60,6 +60,7 @@ import type {
 
 export function App() {
   const [authStatus, setAuthStatus] = useState<'checking' | 'unauthenticated' | 'authenticated'>('checking');
+  const [realtimeMode, setRealtimeMode] = useState<'sse' | 'poll'>('poll');
   const [showAuthGate, setShowAuthGate] = useState(false);
   const [publicMeta, setPublicMeta] = useState<{
     schools: UdnSchool[];
@@ -172,6 +173,7 @@ export function App() {
           activeNow: session.stats.activeNow,
           totalStudents: session.stats.totalStudents
         });
+        setRealtimeMode(session.realtime === 'sse' ? 'sse' : 'poll');
         if (session.authenticated) {
           setAuthStatus('authenticated');
           setShowAuthGate(false);
@@ -214,84 +216,124 @@ export function App() {
     }
   };
 
-  // Real-time SSE connection for live 2-way matches, likes, chat & typing between real ĐHĐN students
+  // Real-time sync: SSE on persistent Node server, smart visibility-aware polling on Vercel Serverless
   useEffect(() => {
     if (authStatus !== 'authenticated') return;
-    const es = new EventSource('/api/events');
 
-    const handleMatchCreated = (ev: MessageEvent) => {
-      try {
-        const info = JSON.parse(ev.data) as { partnerName?: string; partnerSchool?: string };
-        showToast(`♥ TƯƠNG HỢP MỚI · ${info.partnerName || 'SV ĐHĐN'} (${info.partnerSchool || 'ĐHĐN'})`);
-      } catch {
-        // ignore
-      }
-      loadState(filtersRef.current);
-    };
+    if (realtimeMode === 'sse') {
+      const es = new EventSource('/api/events');
 
-    const handleLikesUpdated = (ev: MessageEvent) => {
-      try {
-        const info = JSON.parse(ev.data) as { fromSchool?: string };
-        showToast(`♥ SV ${info.fromSchool || 'ĐHĐN'} VỪA THẢ TIM HỒ SƠ CỦA BẠN!`);
-      } catch {
-        // ignore
-      }
-      loadState(filtersRef.current);
-    };
-
-    const handleMessageNew = (ev: MessageEvent) => {
-      try {
-        const info = JSON.parse(ev.data) as {
-          matchId: string;
-          message: ChatMessage;
-          senderName?: string;
-        };
-        if (activeMatchRef.current === info.matchId) {
-          setActiveMessages((prev) =>
-            prev.some((m) => m.id === info.message.id) ? prev : [...prev, info.message]
-          );
-          setTypingMatchId((cur) => (cur === info.matchId ? null : cur));
-          // Mark as read on server
-          fetchMessages(info.matchId).catch(() => {});
-        } else {
-          showToast(`TIN NHẮN MỚI TỪ ${info.senderName || 'SV ĐHĐN'}`);
+      const handleMatchCreated = (ev: MessageEvent) => {
+        try {
+          const info = JSON.parse(ev.data) as { partnerName?: string; partnerSchool?: string };
+          showToast(`♥ TƯƠNG HỢP MỚI · ${info.partnerName || 'SV ĐHĐN'} (${info.partnerSchool || 'ĐHĐN'})`);
+        } catch {
+          // ignore
         }
         loadState(filtersRef.current);
-      } catch {
-        // ignore
-      }
-    };
+      };
 
-    const handleTyping = (ev: MessageEvent) => {
-      try {
-        const info = JSON.parse(ev.data) as { matchId: string };
-        if (activeMatchRef.current === info.matchId) {
-          setTypingMatchId(info.matchId);
-          if (typingClearRef.current) window.clearTimeout(typingClearRef.current);
-          typingClearRef.current = window.setTimeout(() => {
+      const handleLikesUpdated = (ev: MessageEvent) => {
+        try {
+          const info = JSON.parse(ev.data) as { fromSchool?: string };
+          showToast(`♥ SV ${info.fromSchool || 'ĐHĐN'} VỪA THẢ TIM HỒ SƠ CỦA BẠN!`);
+        } catch {
+          // ignore
+        }
+        loadState(filtersRef.current);
+      };
+
+      const handleMessageNew = (ev: MessageEvent) => {
+        try {
+          const info = JSON.parse(ev.data) as {
+            matchId: string;
+            message: ChatMessage;
+            senderName?: string;
+          };
+          if (activeMatchRef.current === info.matchId) {
+            setActiveMessages((prev) =>
+              prev.some((m) => m.id === info.message.id) ? prev : [...prev, info.message]
+            );
             setTypingMatchId((cur) => (cur === info.matchId ? null : cur));
-          }, 2600);
+            fetchMessages(info.matchId).catch(() => {});
+          } else {
+            showToast(`TIN NHẮN MỚI TỪ ${info.senderName || 'SV ĐHĐN'}`);
+          }
+          loadState(filtersRef.current);
+        } catch {
+          // ignore
+        }
+      };
+
+      const handleTyping = (ev: MessageEvent) => {
+        try {
+          const info = JSON.parse(ev.data) as { matchId: string };
+          if (activeMatchRef.current === info.matchId) {
+            setTypingMatchId(info.matchId);
+            if (typingClearRef.current) window.clearTimeout(typingClearRef.current);
+            typingClearRef.current = window.setTimeout(() => {
+              setTypingMatchId((cur) => (cur === info.matchId ? null : cur));
+            }, 2600);
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      const handleStateRefresh = () => {
+        loadState(filtersRef.current);
+      };
+
+      es.addEventListener('match_created', handleMatchCreated);
+      es.addEventListener('likes_updated', handleLikesUpdated);
+      es.addEventListener('message_new', handleMessageNew);
+      es.addEventListener('typing', handleTyping);
+      es.addEventListener('state_refresh', handleStateRefresh);
+
+      return () => {
+        es.close();
+        if (typingClearRef.current) window.clearTimeout(typingClearRef.current);
+      };
+    }
+
+    // Serverless smart polling (paused when tab hidden; fast 2.5s inside open chat, 9s background sync)
+    let cancelled = false;
+    const pollChat = async () => {
+      if (cancelled || document.visibilityState !== 'visible') return;
+      const mid = activeMatchRef.current;
+      if (!mid) return;
+      try {
+        const res = await fetchMessages(mid);
+        if (!cancelled && activeMatchRef.current === mid) {
+          setActiveMessages(res.messages || []);
         }
       } catch {
-        // ignore
+        // ignore transient errors
       }
     };
 
-    const handleStateRefresh = () => {
-      loadState(filtersRef.current);
+    const pollState = async () => {
+      if (cancelled || document.visibilityState !== 'visible') return;
+      await loadState(filtersRef.current);
     };
 
-    es.addEventListener('match_created', handleMatchCreated);
-    es.addEventListener('likes_updated', handleLikesUpdated);
-    es.addEventListener('message_new', handleMessageNew);
-    es.addEventListener('typing', handleTyping);
-    es.addEventListener('state_refresh', handleStateRefresh);
+    const chatTimer = window.setInterval(pollChat, 2500);
+    const stateTimer = window.setInterval(pollState, 9000);
+    const onFocus = () => {
+      pollState();
+      pollChat();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
 
     return () => {
-      es.close();
-      if (typingClearRef.current) window.clearTimeout(typingClearRef.current);
+      cancelled = true;
+      window.clearInterval(chatTimer);
+      window.clearInterval(stateTimer);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
     };
-  }, [authStatus, loadState, showToast]);
+  }, [authStatus, realtimeMode, loadState, showToast]);
 
   const refreshWithFilters = async (nextFilters: DiscoverFilters) => {
     setFilters(nextFilters);

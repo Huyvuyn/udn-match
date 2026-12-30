@@ -1,7 +1,8 @@
 import net from 'node:net';
 import tls from 'node:tls';
 
-const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const IS_PRODUCTION =
+  process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production';
 const ALLOW_DEV_OTP =
   process.env.ALLOW_DEV_OTP !== undefined
     ? process.env.ALLOW_DEV_OTP.toLowerCase() === 'true'

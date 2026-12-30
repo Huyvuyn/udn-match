@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
+import pg from 'pg';
 import {
   UDN_SCHOOLS,
   CAMPUS_AREAS,
@@ -18,7 +18,9 @@ const DATA_DIR = path.join(ROOT_DIR, 'data');
 const DEFAULT_DB_PATH = path.join(DATA_DIR, 'udnmatch.db');
 const LEGACY_JSON_PATH = path.join(DATA_DIR, 'store.json');
 
-export const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+export const IS_VERCEL = Boolean(process.env.VERCEL);
+export const IS_PRODUCTION =
+  process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production';
 export const ENABLE_DEMO_PROFILES =
   process.env.ENABLE_DEMO_PROFILES !== undefined
     ? process.env.ENABLE_DEMO_PROFILES.toLowerCase() === 'true'
@@ -28,10 +30,25 @@ const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
 const OTP_TTL_MS = 1000 * 60 * 5; // 5 minutes
 const OTP_MAX_ATTEMPTS = 5;
 
-let dbInstance = null;
+function getPostgresUrl() {
+  return (
+    process.env.DATABASE_URL ||
+    process.env.POSTGRES_URL ||
+    process.env.NEON_DATABASE_URL ||
+    process.env.POSTGRES_PRISMA_URL ||
+    ''
+  ).trim();
+}
+
+export function getDbDriver() {
+  if (getPostgresUrl()) return 'postgres';
+  return IS_VERCEL ? 'sqlite-ephemeral' : 'sqlite-wal';
+}
 
 export function getDbPath() {
-  return process.env.DATABASE_PATH ? path.resolve(process.env.DATABASE_PATH) : DEFAULT_DB_PATH;
+  if (process.env.DATABASE_PATH) return path.resolve(process.env.DATABASE_PATH);
+  if (IS_VERCEL) return '/tmp/udnmatch.db';
+  return DEFAULT_DB_PATH;
 }
 
 export function getSchoolByCode(code) {
@@ -107,7 +124,7 @@ function rowToUser(row) {
   return {
     id: row.id,
     name: row.name,
-    age: row.age,
+    age: Number(row.age) || 20,
     gender: row.gender,
     lookingForGender: row.looking_for_gender || 'all',
     schoolCode: row.school_code,
@@ -119,7 +136,7 @@ function rowToUser(row) {
     cohort: row.cohort || '',
     area: row.area || school.area,
     intent: row.intent || 'both',
-    verified: Boolean(row.verified),
+    verified: Boolean(Number(row.verified)),
     studentEmail: row.email,
     avatar: row.avatar || '/assets/avatars/me-default.svg',
     mbti: row.mbti || '',
@@ -128,25 +145,42 @@ function rowToUser(row) {
     lookingFor: row.looking_for || '',
     interests: safeJsonParse(row.interests_json, []),
     prompts: safeJsonParse(row.prompts_json, []),
-    onboardingCompleted: Boolean(row.onboarding_completed),
-    showOnCover: row.show_on_cover === undefined ? true : Boolean(row.show_on_cover),
-    isSeed: Boolean(row.is_seed),
-    lastActiveAt: row.last_active_at || row.created_at
+    onboardingCompleted: Boolean(Number(row.onboarding_completed)),
+    showOnCover: row.show_on_cover === undefined ? true : Boolean(Number(row.show_on_cover)),
+    isSeed: Boolean(Number(row.is_seed)),
+    lastActiveAt: Number(row.last_active_at || row.created_at || Date.now())
   };
 }
 
-export function getDb() {
-  if (dbInstance) return dbInstance;
-  const dbPath = getDbPath();
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+/* ============================================================================
+   DUAL-ENGINE ASYNC SQL ADAPTER (PostgreSQL on Vercel / Cloud, SQLite locally)
+   ============================================================================ */
 
-  const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA journal_mode = WAL;');
-  db.exec('PRAGMA foreign_keys = ON;');
-  db.exec('PRAGMA busy_timeout = 5000;');
+function toPgSql(sql) {
+  let idx = 0;
+  let inSingle = false;
+  let out = '';
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (ch === "'" && sql[i - 1] !== '\\') {
+      inSingle = !inSingle;
+      out += ch;
+    } else if (ch === '?' && !inSingle) {
+      idx += 1;
+      out += `$${idx}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
 
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS users (
+const GLOBAL_DB_KEY = '__udnMatchDbPromise';
+
+function buildSchemaSql(isPg) {
+  const binaryType = isPg ? 'BYTEA' : 'BLOB';
+  return [
+    `CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       email TEXT NOT NULL UNIQUE,
       name TEXT NOT NULL,
@@ -169,76 +203,65 @@ export function getDb() {
       onboarding_completed INTEGER NOT NULL DEFAULT 1,
       show_on_cover INTEGER NOT NULL DEFAULT 1,
       is_seed INTEGER NOT NULL DEFAULT 0,
-      created_at INTEGER NOT NULL,
-      last_active_at INTEGER NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_users_seed ON users(is_seed);
-    CREATE INDEX IF NOT EXISTS idx_users_school ON users(school_code);
-
-    CREATE TABLE IF NOT EXISTS sessions (
+      created_at BIGINT NOT NULL,
+      last_active_at BIGINT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_users_seed ON users(is_seed)`,
+    `CREATE INDEX IF NOT EXISTS idx_users_school ON users(school_code)`,
+    `CREATE TABLE IF NOT EXISTS sessions (
       token_hash TEXT PRIMARY KEY,
       user_id TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
-      expires_at INTEGER NOT NULL,
+      created_at BIGINT NOT NULL,
+      expires_at BIGINT NOT NULL,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
-    CREATE INDEX IF NOT EXISTS idx_sessions_exp ON sessions(expires_at);
-
-    CREATE TABLE IF NOT EXISTS otp_challenges (
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_sessions_exp ON sessions(expires_at)`,
+    `CREATE TABLE IF NOT EXISTS otp_challenges (
       email TEXT PRIMARY KEY,
       salt TEXT NOT NULL,
       code_hash TEXT NOT NULL,
       attempts INTEGER NOT NULL DEFAULT 0,
-      created_at INTEGER NOT NULL,
-      expires_at INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS swipes (
+      created_at BIGINT NOT NULL,
+      expires_at BIGINT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS swipes (
       swiper_id TEXT NOT NULL,
       target_id TEXT NOT NULL,
       action TEXT NOT NULL,
       note TEXT NOT NULL DEFAULT '',
-      created_at INTEGER NOT NULL,
+      created_at BIGINT NOT NULL,
       PRIMARY KEY (swiper_id, target_id),
       FOREIGN KEY (swiper_id) REFERENCES users(id) ON DELETE CASCADE,
       FOREIGN KEY (target_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_swipes_target ON swipes(target_id, action);
-
-    CREATE TABLE IF NOT EXISTS matches (
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_swipes_target ON swipes(target_id, action)`,
+    `CREATE TABLE IF NOT EXISTS matches (
       id TEXT PRIMARY KEY,
       user_a_id TEXT NOT NULL,
       user_b_id TEXT NOT NULL,
       mode TEXT NOT NULL DEFAULT 'both',
-      created_at INTEGER NOT NULL,
+      created_at BIGINT NOT NULL,
       UNIQUE (user_a_id, user_b_id),
       FOREIGN KEY (user_a_id) REFERENCES users(id) ON DELETE CASCADE,
       FOREIGN KEY (user_b_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_matches_a ON matches(user_a_id);
-    CREATE INDEX IF NOT EXISTS idx_matches_b ON matches(user_b_id);
-
-    CREATE TABLE IF NOT EXISTS messages (
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_matches_a ON matches(user_a_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_matches_b ON matches(user_b_id)`,
+    `CREATE TABLE IF NOT EXISTS messages (
       id TEXT PRIMARY KEY,
       match_id TEXT NOT NULL,
       sender_id TEXT NOT NULL,
       type TEXT NOT NULL DEFAULT 'text',
       text TEXT NOT NULL DEFAULT '',
       invite_json TEXT,
-      created_at INTEGER NOT NULL,
-      read_at INTEGER,
+      created_at BIGINT NOT NULL,
+      read_at BIGINT,
       FOREIGN KEY (match_id) REFERENCES matches(id) ON DELETE CASCADE,
       FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_messages_match ON messages(match_id, created_at);
-
-    CREATE TABLE IF NOT EXISTS hangouts (
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_messages_match ON messages(match_id, created_at)`,
+    `CREATE TABLE IF NOT EXISTS hangouts (
       id TEXT PRIMARY KEY,
       title TEXT NOT NULL,
       category TEXT NOT NULL,
@@ -250,64 +273,140 @@ export function getDb() {
       max_slots INTEGER NOT NULL DEFAULT 4,
       description TEXT NOT NULL DEFAULT '',
       is_seed INTEGER NOT NULL DEFAULT 0,
-      created_at INTEGER NOT NULL,
+      created_at BIGINT NOT NULL,
       FOREIGN KEY (host_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS hangout_participants (
+    )`,
+    `CREATE TABLE IF NOT EXISTS hangout_participants (
       hangout_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
-      joined_at INTEGER NOT NULL,
+      joined_at BIGINT NOT NULL,
       PRIMARY KEY (hangout_id, user_id),
       FOREIGN KEY (hangout_id) REFERENCES hangouts(id) ON DELETE CASCADE,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS blocks_reports (
+    )`,
+    `CREATE TABLE IF NOT EXISTS blocks_reports (
       reporter_id TEXT NOT NULL,
       target_id TEXT NOT NULL,
       reason TEXT NOT NULL DEFAULT 'Ẩn / Báo cáo hồ sơ',
-      created_at INTEGER NOT NULL,
+      created_at BIGINT NOT NULL,
       PRIMARY KEY (reporter_id, target_id),
       FOREIGN KEY (reporter_id) REFERENCES users(id) ON DELETE CASCADE,
       FOREIGN KEY (target_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS uploads (
+    )`,
+    `CREATE TABLE IF NOT EXISTS uploads (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL,
       mime_type TEXT NOT NULL,
-      data BLOB NOT NULL,
-      created_at INTEGER NOT NULL,
+      data ${binaryType} NOT NULL,
+      created_at BIGINT NOT NULL,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-  `);
-
-  dbInstance = db;
-  // Safe additive migration for existing SQLite databases created before show_on_cover
-  try {
-    db.exec('ALTER TABLE users ADD COLUMN show_on_cover INTEGER NOT NULL DEFAULT 1;');
-  } catch {
-    // Column already exists
-  }
-  seedDemoRecordsIfEnabled(db);
-  migrateLegacyJsonIfNeeded(db);
-  return dbInstance;
+    )`
+  ];
 }
 
-function seedDemoRecordsIfEnabled(db) {
+async function createDbAdapter() {
+  const pgUrl = getPostgresUrl();
+  let adapter;
+
+  if (pgUrl) {
+    const isLocal = pgUrl.includes('localhost') || pgUrl.includes('127.0.0.1');
+    const pool = new pg.Pool({
+      connectionString: pgUrl,
+      max: IS_VERCEL ? 5 : 10,
+      idleTimeoutMillis: 15000,
+      connectionTimeoutMillis: 10000,
+      ssl: isLocal ? false : { rejectUnauthorized: false }
+    });
+
+    adapter = {
+      driver: 'postgres',
+      async exec(sql) {
+        await pool.query(sql);
+      },
+      async get(sql, ...params) {
+        const res = await pool.query(toPgSql(sql), params);
+        return res.rows[0] || null;
+      },
+      async all(sql, ...params) {
+        const res = await pool.query(toPgSql(sql), params);
+        return res.rows;
+      },
+      async run(sql, ...params) {
+        await pool.query(toPgSql(sql), params);
+      }
+    };
+  } else {
+    const { DatabaseSync } = await import('node:sqlite');
+    const dbPath = getDbPath();
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const sqlite = new DatabaseSync(dbPath);
+    sqlite.exec('PRAGMA journal_mode = WAL;');
+    sqlite.exec('PRAGMA foreign_keys = ON;');
+    sqlite.exec('PRAGMA busy_timeout = 5000;');
+
+    adapter = {
+      driver: IS_VERCEL ? 'sqlite-ephemeral' : 'sqlite-wal',
+      async exec(sql) {
+        sqlite.exec(sql);
+      },
+      async get(sql, ...params) {
+        return sqlite.prepare(sql).get(...params) || null;
+      },
+      async all(sql, ...params) {
+        return sqlite.prepare(sql).all(...params);
+      },
+      async run(sql, ...params) {
+        sqlite.prepare(sql).run(...params);
+      }
+    };
+  }
+
+  for (const stmt of buildSchemaSql(adapter.driver === 'postgres')) {
+    await adapter.exec(stmt);
+  }
+
+  // Safe additive migration for databases created before show_on_cover
+  if (adapter.driver === 'postgres') {
+    await adapter.exec(
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS show_on_cover INTEGER NOT NULL DEFAULT 1'
+    );
+  } else {
+    try {
+      await adapter.exec('ALTER TABLE users ADD COLUMN show_on_cover INTEGER NOT NULL DEFAULT 1');
+    } catch {
+      // Column already exists
+    }
+  }
+
+  await seedDemoRecordsIfEnabled(adapter);
+  if (adapter.driver !== 'postgres' && !IS_VERCEL) {
+    await migrateLegacyJsonIfNeeded(adapter);
+  }
+  return adapter;
+}
+
+export function getDb() {
+  if (!globalThis[GLOBAL_DB_KEY]) {
+    globalThis[GLOBAL_DB_KEY] = createDbAdapter().catch((err) => {
+      globalThis[GLOBAL_DB_KEY] = null;
+      throw err;
+    });
+  }
+  return globalThis[GLOBAL_DB_KEY];
+}
+
+async function seedDemoRecordsIfEnabled(db) {
   if (!ENABLE_DEMO_PROFILES) return;
   const now = Date.now();
-  const upsertUser = db.prepare(`
-    INSERT OR IGNORE INTO users (
-      id, email, name, age, gender, looking_for_gender, school_code, major, cohort,
-      area, intent, verified, avatar, mbti, zodiac, bio, looking_for,
-      interests_json, prompts_json, onboarding_completed, is_seed, created_at, last_active_at
-    ) VALUES (?, ?, ?, ?, ?, 'all', ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)
-  `);
 
   for (const p of SEED_PROFILES) {
-    upsertUser.run(
+    await db.run(
+      `INSERT INTO users (
+        id, email, name, age, gender, looking_for_gender, school_code, major, cohort,
+        area, intent, verified, avatar, mbti, zodiac, bio, looking_for,
+        interests_json, prompts_json, onboarding_completed, is_seed, created_at, last_active_at
+      ) VALUES (?, ?, ?, ?, ?, 'all', ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)
+      ON CONFLICT DO NOTHING`,
       p.id,
       p.studentEmail.toLowerCase(),
       p.name,
@@ -330,18 +429,14 @@ function seedDemoRecordsIfEnabled(db) {
     );
   }
 
-  const insertHangout = db.prepare(`
-    INSERT OR IGNORE INTO hangouts (
-      id, title, category, intent, spot, time_text, host_id, host_school,
-      max_slots, description, is_seed, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-  `);
-  const insertPart = db.prepare(`
-    INSERT OR IGNORE INTO hangout_participants (hangout_id, user_id, joined_at) VALUES (?, ?, ?)
-  `);
-
-  SEED_HANGOUTS.forEach((h, idx) => {
-    insertHangout.run(
+  for (let idx = 0; idx < SEED_HANGOUTS.length; idx++) {
+    const h = SEED_HANGOUTS[idx];
+    await db.run(
+      `INSERT INTO hangouts (
+        id, title, category, intent, spot, time_text, host_id, host_school,
+        max_slots, description, is_seed, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      ON CONFLICT DO NOTHING`,
       h.id,
       h.title,
       h.category,
@@ -355,32 +450,37 @@ function seedDemoRecordsIfEnabled(db) {
       now - (idx + 1) * 1000 * 60 * 60
     );
     for (const pid of h.participants || []) {
-      insertPart.run(h.id, pid, now - 1000 * 60 * 30);
+      await db.run(
+        `INSERT INTO hangout_participants (hangout_id, user_id, joined_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT DO NOTHING`,
+        h.id,
+        pid,
+        now - 1000 * 60 * 30
+      );
     }
-  });
+  }
 }
 
-function migrateLegacyJsonIfNeeded(db) {
+async function migrateLegacyJsonIfNeeded(db) {
   if (!fs.existsSync(LEGACY_JSON_PATH)) return;
-  const realCount = db.prepare('SELECT COUNT(*) AS c FROM users WHERE is_seed = 0').get().c;
-  if (realCount > 0) return;
+  const countRow = await db.get('SELECT COUNT(*) AS c FROM users WHERE is_seed = 0');
+  if (Number(countRow?.c || 0) > 0) return;
 
   try {
     const raw = JSON.parse(fs.readFileSync(LEGACY_JSON_PATH, 'utf8'));
     if (!raw || raw.version !== 2 || !raw.accounts) return;
 
-    const insertUser = db.prepare(`
-      INSERT OR IGNORE INTO users (
-        id, email, name, age, gender, looking_for_gender, school_code, major, cohort,
-        area, intent, verified, avatar, mbti, zodiac, bio, looking_for,
-        interests_json, prompts_json, onboarding_completed, is_seed, created_at, last_active_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-    `);
-
     for (const [email, acc] of Object.entries(raw.accounts)) {
       const u = acc?.user;
       if (!u || !validateUdnStudentEmail(email).valid) continue;
-      insertUser.run(
+      await db.run(
+        `INSERT INTO users (
+          id, email, name, age, gender, looking_for_gender, school_code, major, cohort,
+          area, intent, verified, avatar, mbti, zodiac, bio, looking_for,
+          interests_json, prompts_json, onboarding_completed, is_seed, created_at, last_active_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+        ON CONFLICT DO NOTHING`,
         u.id,
         email.toLowerCase(),
         u.name || 'Sinh viên ĐHĐN',
@@ -413,93 +513,109 @@ export function getSeedMetaById(id) {
   return SEED_PROFILES.find((p) => p.id === id) || null;
 }
 
-export function getUserById(userId) {
-  const db = getDb();
-  const row = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+export async function getUserById(userId) {
+  const db = await getDb();
+  const row = await db.get('SELECT * FROM users WHERE id = ?', userId);
   return rowToUser(row);
 }
 
-export function getUserByEmail(email) {
-  const db = getDb();
-  const row = db.prepare('SELECT * FROM users WHERE email = ? AND is_seed = 0').get(email.toLowerCase());
+export async function getUserByEmail(email) {
+  const db = await getDb();
+  const row = await db.get(
+    'SELECT * FROM users WHERE email = ? AND is_seed = 0',
+    email.toLowerCase()
+  );
   return rowToUser(row);
 }
 
-export function touchUserActivity(userId) {
-  const db = getDb();
-  db.prepare('UPDATE users SET last_active_at = ? WHERE id = ?').run(Date.now(), userId);
+export async function touchUserActivity(userId) {
+  const db = await getDb();
+  await db.run('UPDATE users SET last_active_at = ? WHERE id = ?', Date.now(), userId);
 }
 
-export function getAccountSavedStats(userId) {
-  const db = getDb();
-  const matchesCount = db
-    .prepare('SELECT COUNT(*) AS c FROM matches WHERE user_a_id = ? OR user_b_id = ?')
-    .get(userId, userId).c;
-  const hangoutsCount = db
-    .prepare(
+export async function getAccountSavedStats(userId) {
+  const db = await getDb();
+  const [mRow, hRow, sRow] = await Promise.all([
+    db.get('SELECT COUNT(*) AS c FROM matches WHERE user_a_id = ? OR user_b_id = ?', userId, userId),
+    db.get(
       `SELECT COUNT(DISTINCT h.id) AS c
        FROM hangouts h
        LEFT JOIN hangout_participants hp ON hp.hangout_id = h.id AND hp.user_id = ?
-       WHERE h.host_id = ? OR hp.user_id IS NOT NULL`
-    )
-    .get(userId, userId).c;
-  const swipesCount = db
-    .prepare('SELECT COUNT(*) AS c FROM swipes WHERE swiper_id = ?')
-    .get(userId).c;
-  return { matchesCount, hangoutsCount, swipesCount };
+       WHERE h.host_id = ? OR hp.user_id IS NOT NULL`,
+      userId,
+      userId
+    ),
+    db.get('SELECT COUNT(*) AS c FROM swipes WHERE swiper_id = ?', userId)
+  ]);
+
+  return {
+    matchesCount: Number(mRow?.c || 0),
+    hangoutsCount: Number(hRow?.c || 0),
+    swipesCount: Number(sRow?.c || 0)
+  };
 }
 
-export function createOtpChallengeRecord(email) {
-  const db = getDb();
+export async function createOtpChallengeRecord(email) {
+  const db = await getDb();
   const now = Date.now();
   const code = String(crypto.randomInt(100000, 999999));
   const salt = crypto.randomBytes(16).toString('hex');
   const codeHash = hashSha256(`${salt}:${code}`);
   const expiresAt = now + OTP_TTL_MS;
 
-  db.prepare(`
-    INSERT INTO otp_challenges (email, salt, code_hash, attempts, created_at, expires_at)
-    VALUES (?, ?, ?, 0, ?, ?)
-    ON CONFLICT(email) DO UPDATE SET
-      salt = excluded.salt,
-      code_hash = excluded.code_hash,
-      attempts = 0,
-      created_at = excluded.created_at,
-      expires_at = excluded.expires_at
-  `).run(email, salt, codeHash, now, expiresAt);
+  await db.run(
+    `INSERT INTO otp_challenges (email, salt, code_hash, attempts, created_at, expires_at)
+     VALUES (?, ?, ?, 0, ?, ?)
+     ON CONFLICT(email) DO UPDATE SET
+       salt = excluded.salt,
+       code_hash = excluded.code_hash,
+       attempts = 0,
+       created_at = excluded.created_at,
+       expires_at = excluded.expires_at`,
+    email,
+    salt,
+    codeHash,
+    now,
+    expiresAt
+  );
 
   return { code, expiresInSec: Math.round(OTP_TTL_MS / 1000) };
 }
 
-function seedStarterMatchForNewDemoUser(db, user) {
+async function seedStarterMatchForNewDemoUser(db, user) {
   if (!ENABLE_DEMO_PROFILES) return;
-  const starterSeed = db.prepare('SELECT id FROM users WHERE id = ? AND is_seed = 1').get('sv-hoangphuc');
+  const starterSeed = await db.get('SELECT id FROM users WHERE id = ? AND is_seed = 1', 'sv-hoangphuc');
   if (!starterSeed) return;
 
   const now = Date.now();
   const [a, b] = [user.id, 'sv-hoangphuc'].sort();
   const matchId = `match-${crypto.randomUUID().slice(0, 8)}`;
 
-  db.prepare(`
-    INSERT OR IGNORE INTO swipes (swiper_id, target_id, action, note, created_at)
-    VALUES (?, 'sv-hoangphuc', 'like', '', ?)
-  `).run(user.id, now - 1000 * 60 * 35);
+  await db.run(
+    `INSERT INTO swipes (swiper_id, target_id, action, note, created_at)
+     VALUES (?, 'sv-hoangphuc', 'like', '', ?)
+     ON CONFLICT DO NOTHING`,
+    user.id,
+    now - 1000 * 60 * 35
+  );
 
-  db.prepare(`
-    INSERT OR IGNORE INTO matches (id, user_a_id, user_b_id, mode, created_at)
-    VALUES (?, ?, ?, 'friends', ?)
-  `).run(matchId, a, b, now - 1000 * 60 * 35);
+  await db.run(
+    `INSERT INTO matches (id, user_a_id, user_b_id, mode, created_at)
+     VALUES (?, ?, ?, 'friends', ?)
+     ON CONFLICT DO NOTHING`,
+    matchId,
+    a,
+    b,
+    now - 1000 * 60 * 35
+  );
 
-  const created = db
-    .prepare('SELECT id FROM matches WHERE user_a_id = ? AND user_b_id = ?')
-    .get(a, b);
+  const created = await db.get('SELECT id FROM matches WHERE user_a_id = ? AND user_b_id = ?', a, b);
   if (created) {
-    const msgCount = db.prepare('SELECT COUNT(*) AS c FROM messages WHERE match_id = ?').get(created.id).c;
-    if (msgCount === 0) {
-      db.prepare(`
-        INSERT INTO messages (id, match_id, sender_id, type, text, created_at)
-        VALUES (?, ?, 'sv-hoangphuc', 'text', ?, ?)
-      `).run(
+    const countRow = await db.get('SELECT COUNT(*) AS c FROM messages WHERE match_id = ?', created.id);
+    if (Number(countRow?.c || 0) === 0) {
+      await db.run(
+        `INSERT INTO messages (id, match_id, sender_id, type, text, created_at)
+         VALUES (?, ?, 'sv-hoangphuc', 'text', ?, ?)`,
         `msg-${crypto.randomUUID().slice(0, 8)}`,
         created.id,
         `Heyy ${user.name}! Chào mừng đồng môn ${user.schoolName} vào UDN Match 📸 Mình bên VKU Hòa Quý đây, hôm nào rảnh lập kèo đi cafe hoặc photowalk Đà Nẵng nha!`,
@@ -509,7 +625,7 @@ function seedStarterMatchForNewDemoUser(db, user) {
   }
 }
 
-export function verifyOtpChallengeAndCreateSession(rawEmail, rawCode, profileSetup = {}) {
+export async function verifyOtpChallengeAndCreateSession(rawEmail, rawCode, profileSetup = {}) {
   const check = validateUdnStudentEmail(rawEmail);
   if (!check.valid) return { ok: false, error: check.error };
 
@@ -519,19 +635,19 @@ export function verifyOtpChallengeAndCreateSession(rawEmail, rawCode, profileSet
     return { ok: false, error: 'Mã xác thực OTP phải gồm đúng 6 chữ số.' };
   }
 
-  const db = getDb();
-  const challenge = db.prepare('SELECT * FROM otp_challenges WHERE email = ?').get(email);
+  const db = await getDb();
+  const challenge = await db.get('SELECT * FROM otp_challenges WHERE email = ?', email);
   if (!challenge) {
     return { ok: false, error: 'Chưa có mã OTP hoặc mã đã hết hạn. Vui lòng yêu cầu gửi mã mới.' };
   }
 
-  if (Date.now() > challenge.expires_at) {
-    db.prepare('DELETE FROM otp_challenges WHERE email = ?').run(email);
+  if (Date.now() > Number(challenge.expires_at)) {
+    await db.run('DELETE FROM otp_challenges WHERE email = ?', email);
     return { ok: false, error: 'Mã OTP đã hết hạn sau 5 phút. Vui lòng yêu cầu gửi mã mới.' };
   }
 
-  if (challenge.attempts >= OTP_MAX_ATTEMPTS) {
-    db.prepare('DELETE FROM otp_challenges WHERE email = ?').run(email);
+  if (Number(challenge.attempts) >= OTP_MAX_ATTEMPTS) {
+    await db.run('DELETE FROM otp_challenges WHERE email = ?', email);
     return { ok: false, error: 'Bạn đã nhập sai quá 5 lần. Vui lòng yêu cầu mã OTP mới.' };
   }
 
@@ -541,8 +657,8 @@ export function verifyOtpChallengeAndCreateSession(rawEmail, rawCode, profileSet
     candidateBuf.length === expectedBuf.length && crypto.timingSafeEqual(candidateBuf, expectedBuf);
 
   if (!okMatch) {
-    const nextAttempts = challenge.attempts + 1;
-    db.prepare('UPDATE otp_challenges SET attempts = ? WHERE email = ?').run(nextAttempts, email);
+    const nextAttempts = Number(challenge.attempts) + 1;
+    await db.run('UPDATE otp_challenges SET attempts = ? WHERE email = ?', nextAttempts, email);
     const remain = OTP_MAX_ATTEMPTS - nextAttempts;
     return {
       ok: false,
@@ -554,10 +670,10 @@ export function verifyOtpChallengeAndCreateSession(rawEmail, rawCode, profileSet
   }
 
   // Consume OTP immediately
-  db.prepare('DELETE FROM otp_challenges WHERE email = ?').run(email);
+  await db.run('DELETE FROM otp_challenges WHERE email = ?', email);
 
   const now = Date.now();
-  let existingRow = db.prepare('SELECT * FROM users WHERE email = ? AND is_seed = 0').get(email);
+  let existingRow = await db.get('SELECT * FROM users WHERE email = ? AND is_seed = 0', email);
   let isNewAccount = false;
 
   if (!existingRow) {
@@ -584,13 +700,12 @@ export function verifyOtpChallengeAndCreateSession(rawEmail, rawCode, profileSet
         ? profileSetup.cohort.trim().slice(0, 20)
         : 'K23';
 
-    db.prepare(`
-      INSERT INTO users (
+    await db.run(
+      `INSERT INTO users (
         id, email, name, age, gender, looking_for_gender, school_code, major, cohort,
         area, intent, verified, avatar, mbti, zodiac, bio, looking_for,
         interests_json, prompts_json, onboarding_completed, is_seed, created_at, last_active_at
-      ) VALUES (?, ?, ?, ?, ?, 'all', ?, ?, ?, ?, ?, 1, '/assets/avatars/me-default.svg', 'ENFP', 'Thiên Bình', ?, ?, ?, ?, 1, 0, ?, ?)
-    `).run(
+      ) VALUES (?, ?, ?, ?, ?, 'all', ?, ?, ?, ?, ?, 1, '/assets/avatars/me-default.svg', 'ENFP', 'Thiên Bình', ?, ?, ?, ?, 1, 0, ?, ?)`,
       userId,
       email,
       cleanName,
@@ -618,33 +733,37 @@ export function verifyOtpChallengeAndCreateSession(rawEmail, rawCode, profileSet
       now
     );
 
-    existingRow = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+    existingRow = await db.get('SELECT * FROM users WHERE id = ?', userId);
     if (typeof profileSetup.avatar === 'string' && profileSetup.avatar.startsWith('data:image/')) {
       try {
-        const savedAvatar = saveAvatarToDb(userId, profileSetup.avatar);
+        const savedAvatar = await saveAvatarToDb(userId, profileSetup.avatar);
         if (savedAvatar) {
-          db.prepare('UPDATE users SET avatar = ? WHERE id = ?').run(savedAvatar, userId);
-          existingRow = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+          await db.run('UPDATE users SET avatar = ? WHERE id = ?', savedAvatar, userId);
+          existingRow = await db.get('SELECT * FROM users WHERE id = ?', userId);
         }
       } catch {
         // Keep default avatar if upload exceeds size limit
       }
     }
-    seedStarterMatchForNewDemoUser(db, rowToUser(existingRow));
+    await seedStarterMatchForNewDemoUser(db, rowToUser(existingRow));
   } else {
-    db.prepare('UPDATE users SET last_active_at = ?, verified = 1 WHERE id = ?').run(now, existingRow.id);
-    existingRow = db.prepare('SELECT * FROM users WHERE id = ?').get(existingRow.id);
+    await db.run('UPDATE users SET last_active_at = ?, verified = 1 WHERE id = ?', now, existingRow.id);
+    existingRow = await db.get('SELECT * FROM users WHERE id = ?', existingRow.id);
   }
 
   const rawToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashSha256(rawToken);
-  db.prepare(`
-    INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
-    VALUES (?, ?, ?, ?)
-  `).run(tokenHash, existingRow.id, now, now + SESSION_TTL_MS);
+  await db.run(
+    `INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
+     VALUES (?, ?, ?, ?)`,
+    tokenHash,
+    existingRow.id,
+    now,
+    now + SESSION_TTL_MS
+  );
 
   // Clean expired sessions opportunistically
-  db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(now);
+  await db.run('DELETE FROM sessions WHERE expires_at < ?', now);
 
   return {
     ok: true,
@@ -658,19 +777,18 @@ export function verifyOtpChallengeAndCreateSession(rawEmail, rawCode, profileSet
  * Returns ONLY real registered students' uploaded photos who opted into the public cover showcase.
  * Never returns AI seed portraits, emails, or personal bios.
  */
-export function getPublicCoverPhotos(limit = 12) {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT id, avatar, school_code
-       FROM users
-       WHERE is_seed = 0
-         AND show_on_cover = 1
-         AND avatar LIKE '/api/uploads/%'
-       ORDER BY last_active_at DESC
-       LIMIT ?`
-    )
-    .all(limit);
+export async function getPublicCoverPhotos(limit = 12) {
+  const db = await getDb();
+  const rows = await db.all(
+    `SELECT id, avatar, school_code
+     FROM users
+     WHERE is_seed = 0
+       AND show_on_cover = 1
+       AND avatar LIKE '/api/uploads/%'
+     ORDER BY last_active_at DESC
+     LIMIT ?`,
+    limit
+  );
 
   return rows.map((r) => {
     const school = getSchoolByCode(r.school_code);
@@ -684,49 +802,49 @@ export function getPublicCoverPhotos(limit = 12) {
   });
 }
 
-export function isPublicCoverUpload(uploadId) {
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT 1 FROM users u
-       JOIN uploads up ON up.user_id = u.id
-       WHERE up.id = ? AND u.is_seed = 0 AND u.show_on_cover = 1 AND u.avatar = ?`
-    )
-    .get(uploadId, `/api/uploads/${uploadId}`);
+export async function isPublicCoverUpload(uploadId) {
+  const db = await getDb();
+  const row = await db.get(
+    `SELECT 1 AS ok FROM users u
+     JOIN uploads up ON up.user_id = u.id
+     WHERE up.id = ? AND u.is_seed = 0 AND u.show_on_cover = 1 AND u.avatar = ?`,
+    uploadId,
+    `/api/uploads/${uploadId}`
+  );
   return Boolean(row);
 }
 
-export function getUserBySessionToken(rawToken) {
+export async function getUserBySessionToken(rawToken) {
   if (!rawToken || typeof rawToken !== 'string') return null;
-  const db = getDb();
+  const db = await getDb();
   const tokenHash = hashSha256(rawToken);
   const now = Date.now();
 
-  const row = db
-    .prepare(
-      `SELECT u.*
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_seed = 0`
-    )
-    .get(tokenHash, now);
+  const row = await db.get(
+    `SELECT u.*
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_seed = 0`,
+    tokenHash,
+    now
+  );
 
   if (!row) return null;
   return rowToUser(row);
 }
 
-export function revokeSessionToken(rawToken) {
+export async function revokeSessionToken(rawToken) {
   if (!rawToken) return;
-  const db = getDb();
-  db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashSha256(rawToken));
+  const db = await getDb();
+  await db.run('DELETE FROM sessions WHERE token_hash = ?', hashSha256(rawToken));
 }
 
-export function deleteUserAccountPermanently(userId) {
-  const db = getDb();
-  db.prepare('DELETE FROM users WHERE id = ? AND is_seed = 0').run(userId);
+export async function deleteUserAccountPermanently(userId) {
+  const db = await getDb();
+  await db.run('DELETE FROM users WHERE id = ? AND is_seed = 0', userId);
 }
 
-export function saveAvatarToDb(userId, dataUrl) {
+export async function saveAvatarToDb(userId, dataUrl) {
   if (!dataUrl || typeof dataUrl !== 'string') return null;
   if (!dataUrl.startsWith('data:image/')) return dataUrl;
   const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,(.+)$/i);
@@ -734,31 +852,37 @@ export function saveAvatarToDb(userId, dataUrl) {
   const rawType = match[1].toLowerCase();
   const mimeType = rawType === 'jpg' ? 'image/jpeg' : `image/${rawType}`;
   const buffer = Buffer.from(match[2], 'base64');
-  if (buffer.length > 5 * 1024 * 1024) {
-    throw new Error('Ảnh đại diện vượt quá 5MB.');
+  if (buffer.length > 4 * 1024 * 1024) {
+    throw new Error('Ảnh đại diện vượt quá 4MB.');
   }
 
-  const db = getDb();
+  const db = await getDb();
   const uploadId = `avt-${Date.now()}-${crypto.randomBytes(5).toString('hex')}`;
-  db.prepare(`
-    INSERT INTO uploads (id, user_id, mime_type, data, created_at)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(uploadId, userId, mimeType, buffer, Date.now());
+  await db.run(
+    `INSERT INTO uploads (id, user_id, mime_type, data, created_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    uploadId,
+    userId,
+    mimeType,
+    buffer,
+    Date.now()
+  );
 
   return `/api/uploads/${uploadId}`;
 }
 
-export function getUploadById(uploadId) {
-  const db = getDb();
-  return db.prepare('SELECT mime_type, data FROM uploads WHERE id = ?').get(uploadId) || null;
+export async function getUploadById(uploadId) {
+  const db = await getDb();
+  return db.get('SELECT mime_type, data FROM uploads WHERE id = ?', uploadId);
 }
 
-export function updateUserProfile(userId, body) {
-  const db = getDb();
-  const current = getUserById(userId);
+export async function updateUserProfile(userId, body) {
+  const db = await getDb();
+  const current = await getUserById(userId);
   if (!current) return null;
 
-  const nextName = typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 60) : current.name;
+  const nextName =
+    typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 60) : current.name;
   const ageNum = Number(body.age);
   const nextAge = body.age !== undefined && ageNum >= 18 && ageNum <= 30 ? ageNum : current.age;
   const nextGender = ['male', 'female', 'other'].includes(body.gender) ? body.gender : current.gender;
@@ -789,7 +913,7 @@ export function updateUserProfile(userId, body) {
 
   let nextAvatar = current.avatar;
   if (typeof body.avatar === 'string' && body.avatar) {
-    const saved = saveAvatarToDb(userId, body.avatar);
+    const saved = await saveAvatarToDb(userId, body.avatar);
     if (saved) nextAvatar = saved;
   }
 
@@ -797,13 +921,12 @@ export function updateUserProfile(userId, body) {
   const nextShowOnCover =
     typeof body.showOnCover === 'boolean' ? (body.showOnCover ? 1 : 0) : current.showOnCover ? 1 : 0;
 
-  db.prepare(`
-    UPDATE users SET
+  await db.run(
+    `UPDATE users SET
       name = ?, age = ?, gender = ?, looking_for_gender = ?, major = ?, cohort = ?,
       area = ?, intent = ?, avatar = ?, mbti = ?, zodiac = ?, bio = ?, looking_for = ?,
       interests_json = ?, prompts_json = ?, onboarding_completed = ?, show_on_cover = ?, last_active_at = ?
-    WHERE id = ?
-  `).run(
+     WHERE id = ?`,
     nextName,
     nextAge,
     nextGender,
@@ -887,21 +1010,20 @@ export function enrichProfileForViewer(viewer, candidate, likesViewer = false) {
   };
 }
 
-function getBlockedSetForUser(db, userId) {
-  const rows = db
-    .prepare(
-      `SELECT target_id AS other_id FROM blocks_reports WHERE reporter_id = ?
-       UNION
-       SELECT reporter_id AS other_id FROM blocks_reports WHERE target_id = ?`
-    )
-    .all(userId, userId);
+async function getBlockedSetForUser(db, userId) {
+  const rows = await db.all(
+    `SELECT target_id AS other_id FROM blocks_reports WHERE reporter_id = ?
+     UNION
+     SELECT reporter_id AS other_id FROM blocks_reports WHERE target_id = ?`,
+    userId,
+    userId
+  );
   return new Set(rows.map((r) => r.other_id));
 }
 
-export function recordSwipe(swiperId, targetId, action, note = '') {
-  const db = getDb();
-  const swiper = getUserById(swiperId);
-  const target = getUserById(targetId);
+export async function recordSwipe(swiperId, targetId, action, note = '') {
+  const db = await getDb();
+  const [swiper, target] = await Promise.all([getUserById(swiperId), getUserById(targetId)]);
   if (!swiper || !target || swiperId === targetId) {
     return { error: 'Không tìm thấy hồ sơ sinh viên.', status: 404 };
   }
@@ -912,19 +1034,26 @@ export function recordSwipe(swiperId, targetId, action, note = '') {
   const now = Date.now();
   const cleanNote = typeof note === 'string' ? note.trim().slice(0, 220) : '';
 
-  db.prepare(`
-    INSERT INTO swipes (swiper_id, target_id, action, note, created_at)
-    VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(swiper_id, target_id) DO UPDATE SET
-      action = excluded.action,
-      note = excluded.note,
-      created_at = excluded.created_at
-  `).run(swiperId, targetId, action, cleanNote, now);
+  await db.run(
+    `INSERT INTO swipes (swiper_id, target_id, action, note, created_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(swiper_id, target_id) DO UPDATE SET
+       action = excluded.action,
+       note = excluded.note,
+       created_at = excluded.created_at`,
+    swiperId,
+    targetId,
+    action,
+    cleanNote,
+    now
+  );
 
   const [userA, userB] = [swiperId, targetId].sort();
-  let existingMatch = db
-    .prepare('SELECT * FROM matches WHERE user_a_id = ? AND user_b_id = ?')
-    .get(userA, userB);
+  const existingMatch = await db.get(
+    'SELECT * FROM matches WHERE user_a_id = ? AND user_b_id = ?',
+    userA,
+    userB
+  );
 
   let matched = false;
   let newMatchRecord = null;
@@ -932,15 +1061,13 @@ export function recordSwipe(swiperId, targetId, action, note = '') {
 
   if (!existingMatch && (action === 'like' || action === 'superlike')) {
     const targetSeed = target.isSeed ? getSeedMetaById(target.id) : null;
-    const reciprocalSwipe = db
-      .prepare(
-        `SELECT action FROM swipes
-         WHERE swiper_id = ? AND target_id = ? AND action IN ('like', 'superlike')`
-      )
-      .get(targetId, swiperId);
+    const reciprocalSwipe = await db.get(
+      `SELECT action FROM swipes
+       WHERE swiper_id = ? AND target_id = ? AND action IN ('like', 'superlike')`,
+      targetId,
+      swiperId
+    );
 
-    // Real 2-way mutual matching for real ĐHĐN accounts!
-    // (For local demo seed profiles, allow superlike or likesCurrentUser to demo matching)
     const isMutual = target.isSeed
       ? action === 'superlike' || (action === 'like' && Boolean(targetSeed?.likesCurrentUser))
       : Boolean(reciprocalSwipe);
@@ -949,10 +1076,15 @@ export function recordSwipe(swiperId, targetId, action, note = '') {
       matched = true;
       const matchId = `match-${crypto.randomUUID().slice(0, 8)}`;
       const mode = action === 'superlike' ? 'superlike' : target.intent || 'both';
-      db.prepare(`
-        INSERT INTO matches (id, user_a_id, user_b_id, mode, created_at)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(matchId, userA, userB, mode, now);
+      await db.run(
+        `INSERT INTO matches (id, user_a_id, user_b_id, mode, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+        matchId,
+        userA,
+        userB,
+        mode,
+        now
+      );
 
       const createdMessages = [];
       if (cleanNote) {
@@ -963,14 +1095,18 @@ export function recordSwipe(swiperId, targetId, action, note = '') {
           text: cleanNote,
           createdAt: now - 500
         };
-        db.prepare(`
-          INSERT INTO messages (id, match_id, sender_id, type, text, created_at)
-          VALUES (?, ?, ?, 'text', ?, ?)
-        `).run(noteMsg.id, matchId, swiperId, noteMsg.text, noteMsg.createdAt);
+        await db.run(
+          `INSERT INTO messages (id, match_id, sender_id, type, text, created_at)
+           VALUES (?, ?, ?, 'text', ?, ?)`,
+          noteMsg.id,
+          matchId,
+          swiperId,
+          noteMsg.text,
+          noteMsg.createdAt
+        );
         createdMessages.push(noteMsg);
       }
 
-      // Only send auto-greeting if partner is a local demo seed profile (never fake messages for real students!)
       if (target.isSeed) {
         const greetMsg = {
           id: `msg-${crypto.randomUUID().slice(0, 8)}`,
@@ -979,10 +1115,15 @@ export function recordSwipe(swiperId, targetId, action, note = '') {
           text: targetSeed?.replyPersona?.greeting || `Chào ${swiper.name}! Tụi mình match rồi nè 😊`,
           createdAt: now
         };
-        db.prepare(`
-          INSERT INTO messages (id, match_id, sender_id, type, text, created_at)
-          VALUES (?, ?, ?, 'text', ?, ?)
-        `).run(greetMsg.id, matchId, target.id, greetMsg.text, greetMsg.createdAt);
+        await db.run(
+          `INSERT INTO messages (id, match_id, sender_id, type, text, created_at)
+           VALUES (?, ?, ?, 'text', ?, ?)`,
+          greetMsg.id,
+          matchId,
+          target.id,
+          greetMsg.text,
+          greetMsg.createdAt
+        );
         createdMessages.push(greetMsg);
       } else {
         notifyPartnerIds = [targetId];
@@ -994,12 +1135,11 @@ export function recordSwipe(swiperId, targetId, action, note = '') {
         messages: createdMessages
       };
     } else if (!target.isSeed) {
-      // One-sided real student like -> notify target real-time so their "Thích bạn" count updates!
       notifyPartnerIds = [targetId];
     }
   }
 
-  touchUserActivity(swiperId);
+  await touchUserActivity(swiperId);
   return {
     ok: true,
     matched,
@@ -1009,52 +1149,50 @@ export function recordSwipe(swiperId, targetId, action, note = '') {
   };
 }
 
-export function rewindLastPass(userId) {
-  const db = getDb();
-  const lastPass = db
-    .prepare(
-      `SELECT target_id FROM swipes
-       WHERE swiper_id = ? AND action = 'pass'
-       ORDER BY created_at DESC LIMIT 1`
-    )
-    .get(userId);
+export async function rewindLastPass(userId) {
+  const db = await getDb();
+  const lastPass = await db.get(
+    `SELECT target_id FROM swipes
+     WHERE swiper_id = ? AND action = 'pass'
+     ORDER BY created_at DESC LIMIT 1`,
+    userId
+  );
   if (!lastPass) {
     return { error: 'Chưa có hồ sơ nào vừa bỏ qua để quay lại.', status: 400 };
   }
-  db.prepare('DELETE FROM swipes WHERE swiper_id = ? AND target_id = ?').run(userId, lastPass.target_id);
+  await db.run('DELETE FROM swipes WHERE swiper_id = ? AND target_id = ?', userId, lastPass.target_id);
   return { ok: true, restoredId: lastPass.target_id };
 }
 
-export function resetSkippedSwipes(userId) {
-  const db = getDb();
-  db.prepare(`
-    DELETE FROM swipes
-    WHERE swiper_id = ?
-      AND action = 'pass'
-  `).run(userId);
+export async function resetSkippedSwipes(userId) {
+  const db = await getDb();
+  await db.run(`DELETE FROM swipes WHERE swiper_id = ? AND action = 'pass'`, userId);
   return { ok: true };
 }
 
-export function getMatchMessagesForUser(userId, matchId) {
-  const db = getDb();
-  const match = db
-    .prepare('SELECT * FROM matches WHERE id = ? AND (user_a_id = ? OR user_b_id = ?)')
-    .get(matchId, userId, userId);
+export async function getMatchMessagesForUser(userId, matchId) {
+  const db = await getDb();
+  const match = await db.get(
+    'SELECT * FROM matches WHERE id = ? AND (user_a_id = ? OR user_b_id = ?)',
+    matchId,
+    userId,
+    userId
+  );
   if (!match) return null;
 
   const partnerId = match.user_a_id === userId ? match.user_b_id : match.user_a_id;
-  const viewer = getUserById(userId);
-  const partner = getUserById(partnerId);
+  const [viewer, partner] = await Promise.all([getUserById(userId), getUserById(partnerId)]);
 
   // Mark incoming messages as read
-  db.prepare(
+  await db.run(
     `UPDATE messages SET read_at = ?
-     WHERE match_id = ? AND sender_id != ? AND read_at IS NULL`
-  ).run(Date.now(), matchId, userId);
+     WHERE match_id = ? AND sender_id != ? AND read_at IS NULL`,
+    Date.now(),
+    matchId,
+    userId
+  );
 
-  const rows = db
-    .prepare('SELECT * FROM messages WHERE match_id = ? ORDER BY created_at ASC')
-    .all(matchId);
+  const rows = await db.all('SELECT * FROM messages WHERE match_id = ? ORDER BY created_at ASC', matchId);
 
   const messages = rows.map((r) => ({
     id: r.id,
@@ -1062,7 +1200,7 @@ export function getMatchMessagesForUser(userId, matchId) {
     type: r.type,
     text: r.text,
     invite: safeJsonParse(r.invite_json, undefined),
-    createdAt: r.created_at
+    createdAt: Number(r.created_at)
   }));
 
   return {
@@ -1074,15 +1212,18 @@ export function getMatchMessagesForUser(userId, matchId) {
   };
 }
 
-export function createChatMessage(userId, matchId, payload) {
-  const db = getDb();
-  const match = db
-    .prepare('SELECT * FROM matches WHERE id = ? AND (user_a_id = ? OR user_b_id = ?)')
-    .get(matchId, userId, userId);
+export async function createChatMessage(userId, matchId, payload) {
+  const db = await getDb();
+  const match = await db.get(
+    'SELECT * FROM matches WHERE id = ? AND (user_a_id = ? OR user_b_id = ?)',
+    matchId,
+    userId,
+    userId
+  );
   if (!match) return { error: 'Không tìm thấy cuộc trò chuyện.', status: 404 };
 
   const partnerId = match.user_a_id === userId ? match.user_b_id : match.user_a_id;
-  const partner = getUserById(partnerId);
+  const partner = await getUserById(partnerId);
 
   const type = payload.type === 'date_invite' ? 'date_invite' : 'text';
   const text = typeof payload.text === 'string' ? payload.text.trim().slice(0, 800) : '';
@@ -1102,10 +1243,9 @@ export function createChatMessage(userId, matchId, payload) {
     createdAt: Date.now()
   };
 
-  db.prepare(`
-    INSERT INTO messages (id, match_id, sender_id, type, text, invite_json, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(
+  await db.run(
+    `INSERT INTO messages (id, match_id, sender_id, type, text, invite_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
     msg.id,
     matchId,
     userId,
@@ -1115,7 +1255,7 @@ export function createChatMessage(userId, matchId, payload) {
     msg.createdAt
   );
 
-  touchUserActivity(userId);
+  await touchUserActivity(userId);
   return {
     ok: true,
     message: msg,
@@ -1157,27 +1297,29 @@ export function buildContextualReply(profile, incomingMessage) {
   return pool[Math.floor(Math.random() * pool.length)];
 }
 
-export function createDemoSeedReplyIfApplicable(userId, matchId) {
-  const db = getDb();
-  const match = db
-    .prepare('SELECT * FROM matches WHERE id = ? AND (user_a_id = ? OR user_b_id = ?)')
-    .get(matchId, userId, userId);
+export async function createDemoSeedReplyIfApplicable(userId, matchId) {
+  const db = await getDb();
+  const match = await db.get(
+    'SELECT * FROM matches WHERE id = ? AND (user_a_id = ? OR user_b_id = ?)',
+    matchId,
+    userId,
+    userId
+  );
   if (!match) return { error: 'Không tìm thấy cuộc trò chuyện.', status: 404 };
 
   const partnerId = match.user_a_id === userId ? match.user_b_id : match.user_a_id;
-  const partner = getUserById(partnerId);
+  const partner = await getUserById(partnerId);
   if (!partner) return { error: 'Không tìm thấy sinh viên.', status: 404 };
 
-  // Never simulate bot replies for real human ĐHĐN student accounts!
   if (!partner.isSeed) {
     return { ok: true, skipped: true, message: null };
   }
 
-  const lastRow = db
-    .prepare(
-      `SELECT * FROM messages WHERE match_id = ? AND sender_id = ? ORDER BY created_at DESC LIMIT 1`
-    )
-    .get(matchId, userId);
+  const lastRow = await db.get(
+    `SELECT * FROM messages WHERE match_id = ? AND sender_id = ? ORDER BY created_at DESC LIMIT 1`,
+    matchId,
+    userId
+  );
 
   const incoming = lastRow
     ? {
@@ -1195,27 +1337,35 @@ export function createDemoSeedReplyIfApplicable(userId, matchId) {
     createdAt: Date.now()
   };
 
-  db.prepare(`
-    INSERT INTO messages (id, match_id, sender_id, type, text, created_at)
-    VALUES (?, ?, ?, 'text', ?, ?)
-  `).run(replyMsg.id, matchId, partner.id, replyMsg.text, replyMsg.createdAt);
+  await db.run(
+    `INSERT INTO messages (id, match_id, sender_id, type, text, created_at)
+     VALUES (?, ?, ?, 'text', ?, ?)`,
+    replyMsg.id,
+    matchId,
+    partner.id,
+    replyMsg.text,
+    replyMsg.createdAt
+  );
 
   return { ok: true, skipped: false, message: replyMsg };
 }
 
-export function deleteMatchForUser(userId, matchId) {
-  const db = getDb();
-  const match = db
-    .prepare('SELECT * FROM matches WHERE id = ? AND (user_a_id = ? OR user_b_id = ?)')
-    .get(matchId, userId, userId);
+export async function deleteMatchForUser(userId, matchId) {
+  const db = await getDb();
+  const match = await db.get(
+    'SELECT * FROM matches WHERE id = ? AND (user_a_id = ? OR user_b_id = ?)',
+    matchId,
+    userId,
+    userId
+  );
   if (!match) return null;
   const partnerId = match.user_a_id === userId ? match.user_b_id : match.user_a_id;
-  db.prepare('DELETE FROM matches WHERE id = ?').run(matchId);
+  await db.run('DELETE FROM matches WHERE id = ?', matchId);
   return { partnerId };
 }
 
-export function createHangoutRecord(user, body) {
-  const db = getDb();
+export async function createHangoutRecord(user, body) {
+  const db = await getDb();
   const title = typeof body.title === 'string' ? body.title.trim() : '';
   const spot = typeof body.spot === 'string' ? body.spot.trim() : '';
   const timeText = typeof body.timeText === 'string' ? body.timeText.trim() : '';
@@ -1230,12 +1380,11 @@ export function createHangoutRecord(user, body) {
   const intent = ['friends', 'love', 'both'].includes(body.intent) ? body.intent : 'friends';
   const description = String(body.description || '').trim().slice(0, 260);
 
-  db.prepare(`
-    INSERT INTO hangouts (
+  await db.run(
+    `INSERT INTO hangouts (
       id, title, category, intent, spot, time_text, host_id, host_school,
       max_slots, description, is_seed, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-  `).run(
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
     id,
     title.slice(0, 100),
     category,
@@ -1249,38 +1398,46 @@ export function createHangoutRecord(user, body) {
     now
   );
 
-  db.prepare(`
-    INSERT INTO hangout_participants (hangout_id, user_id, joined_at) VALUES (?, ?, ?)
-  `).run(id, user.id, now);
+  await db.run(
+    `INSERT INTO hangout_participants (hangout_id, user_id, joined_at) VALUES (?, ?, ?)`,
+    id,
+    user.id,
+    now
+  );
 
   return { ok: true, id };
 }
 
-export function toggleJoinHangoutRecord(userId, hangoutId) {
-  const db = getDb();
-  const hangout = db.prepare('SELECT * FROM hangouts WHERE id = ?').get(hangoutId);
+export async function toggleJoinHangoutRecord(userId, hangoutId) {
+  const db = await getDb();
+  const hangout = await db.get('SELECT * FROM hangouts WHERE id = ?', hangoutId);
   if (!hangout) return { error: 'Không tìm thấy kèo này.', status: 404 };
 
-  const exists = db
-    .prepare('SELECT 1 FROM hangout_participants WHERE hangout_id = ? AND user_id = ?')
-    .get(hangoutId, userId);
+  const exists = await db.get(
+    'SELECT 1 AS ok FROM hangout_participants WHERE hangout_id = ? AND user_id = ?',
+    hangoutId,
+    userId
+  );
 
   if (exists) {
-    db.prepare('DELETE FROM hangout_participants WHERE hangout_id = ? AND user_id = ?').run(
+    await db.run(
+      'DELETE FROM hangout_participants WHERE hangout_id = ? AND user_id = ?',
       hangoutId,
       userId
     );
     return { ok: true, joined: false };
   }
 
-  const currentCount = db
-    .prepare('SELECT COUNT(*) AS c FROM hangout_participants WHERE hangout_id = ?')
-    .get(hangoutId).c;
-  if (currentCount >= hangout.max_slots) {
+  const countRow = await db.get(
+    'SELECT COUNT(*) AS c FROM hangout_participants WHERE hangout_id = ?',
+    hangoutId
+  );
+  if (Number(countRow?.c || 0) >= Number(hangout.max_slots)) {
     return { error: 'Kèo này đã đủ số lượng thành viên rồi!', status: 400 };
   }
 
-  db.prepare('INSERT INTO hangout_participants (hangout_id, user_id, joined_at) VALUES (?, ?, ?)').run(
+  await db.run(
+    'INSERT INTO hangout_participants (hangout_id, user_id, joined_at) VALUES (?, ?, ?)',
     hangoutId,
     userId,
     Date.now()
@@ -1288,44 +1445,53 @@ export function toggleJoinHangoutRecord(userId, hangoutId) {
   return { ok: true, joined: true };
 }
 
-export function deleteHangoutRecord(userId, hangoutId) {
-  const db = getDb();
-  const hangout = db.prepare('SELECT host_id FROM hangouts WHERE id = ?').get(hangoutId);
+export async function deleteHangoutRecord(userId, hangoutId) {
+  const db = await getDb();
+  const hangout = await db.get('SELECT host_id FROM hangouts WHERE id = ?', hangoutId);
   if (!hangout) return { error: 'Không tìm thấy kèo này.', status: 404 };
   if (hangout.host_id !== userId) {
     return { error: 'Bạn chỉ có thể xóa kèo do chính bạn đã đăng.', status: 403 };
   }
-  db.prepare('DELETE FROM hangouts WHERE id = ?').run(hangoutId);
+  await db.run('DELETE FROM hangouts WHERE id = ?', hangoutId);
   return { ok: true };
 }
 
-export function blockAndReportUser(reporterId, targetId, reason = '') {
-  const db = getDb();
-  const target = getUserById(targetId);
+export async function blockAndReportUser(reporterId, targetId, reason = '') {
+  const db = await getDb();
+  const target = await getUserById(targetId);
   if (!target) return { error: 'Không tìm thấy hồ sơ sinh viên.', status: 404 };
 
-  db.prepare(`
-    INSERT INTO blocks_reports (reporter_id, target_id, reason, created_at)
-    VALUES (?, ?, ?, ?)
-    ON CONFLICT(reporter_id, target_id) DO UPDATE SET
-      reason = excluded.reason,
-      created_at = excluded.created_at
-  `).run(reporterId, targetId, String(reason || 'Ẩn / Báo cáo hồ sơ').slice(0, 200), Date.now());
+  await db.run(
+    `INSERT INTO blocks_reports (reporter_id, target_id, reason, created_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(reporter_id, target_id) DO UPDATE SET
+       reason = excluded.reason,
+       created_at = excluded.created_at`,
+    reporterId,
+    targetId,
+    String(reason || 'Ẩn / Báo cáo hồ sơ').slice(0, 200),
+    Date.now()
+  );
 
   const [a, b] = [reporterId, targetId].sort();
-  db.prepare('DELETE FROM matches WHERE user_a_id = ? AND user_b_id = ?').run(a, b);
+  await db.run('DELETE FROM matches WHERE user_a_id = ? AND user_b_id = ?', a, b);
   return { ok: true };
 }
 
-export function getPublicAuthSummary() {
-  const db = getDb();
-  const realCount = db.prepare('SELECT COUNT(*) AS c FROM users WHERE is_seed = 0').get().c;
-  const seedCount = ENABLE_DEMO_PROFILES
-    ? db.prepare('SELECT COUNT(*) AS c FROM users WHERE is_seed = 1').get().c
-    : 0;
-  const activeReal = db
-    .prepare('SELECT COUNT(*) AS c FROM users WHERE is_seed = 0 AND last_active_at > ?')
-    .get(Date.now() - 1000 * 60 * 15).c;
+export async function getPublicAuthSummary() {
+  const db = await getDb();
+  const [realRow, seedRow, activeRow] = await Promise.all([
+    db.get('SELECT COUNT(*) AS c FROM users WHERE is_seed = 0'),
+    ENABLE_DEMO_PROFILES ? db.get('SELECT COUNT(*) AS c FROM users WHERE is_seed = 1') : Promise.resolve({ c: 0 }),
+    db.get(
+      'SELECT COUNT(*) AS c FROM users WHERE is_seed = 0 AND last_active_at > ?',
+      Date.now() - 1000 * 60 * 15
+    )
+  ]);
+
+  const realCount = Number(realRow?.c || 0);
+  const seedCount = Number(seedRow?.c || 0);
+  const activeReal = Number(activeRow?.c || 0);
 
   return {
     schools: UDN_SCHOOLS,
@@ -1337,40 +1503,64 @@ export function getPublicAuthSummary() {
   };
 }
 
-export function getBootstrapPayload(userId, filters = {}) {
-  const db = getDb();
-  const user = getUserById(userId);
+export async function getBootstrapPayload(userId, filters = {}) {
+  const db = await getDb();
+  const user = await getUserById(userId);
   if (!user) return null;
 
-  const blockedSet = getBlockedSetForUser(db, userId);
+  const [
+    blockedSet,
+    mySwipes,
+    matchRows,
+    incomingLikesRows,
+    candidateRows,
+    hangoutRows,
+    allPartRows,
+    pubSummary,
+    coverPhotos
+  ] = await Promise.all([
+    getBlockedSetForUser(db, userId),
+    db.all('SELECT target_id, action FROM swipes WHERE swiper_id = ?', userId),
+    db.all('SELECT * FROM matches WHERE user_a_id = ? OR user_b_id = ?', userId, userId),
+    db.all(
+      `SELECT swiper_id FROM swipes
+       WHERE target_id = ? AND action IN ('like', 'superlike')`,
+      userId
+    ),
+    ENABLE_DEMO_PROFILES
+      ? db.all('SELECT * FROM users WHERE id != ?', userId)
+      : db.all('SELECT * FROM users WHERE id != ? AND is_seed = 0', userId),
+    ENABLE_DEMO_PROFILES
+      ? db.all(
+          `SELECT h.*, u.name AS host_name, u.avatar AS host_avatar
+           FROM hangouts h
+           JOIN users u ON u.id = h.host_id
+           ORDER BY h.created_at DESC`
+        )
+      : db.all(
+          `SELECT h.*, u.name AS host_name, u.avatar AS host_avatar
+           FROM hangouts h
+           JOIN users u ON u.id = h.host_id
+           WHERE h.is_seed = 0
+           ORDER BY h.created_at DESC`
+        ),
+    db.all('SELECT hangout_id, user_id FROM hangout_participants'),
+    getPublicAuthSummary(),
+    getPublicCoverPhotos(12)
+  ]);
 
-  const mySwipes = db.prepare('SELECT target_id, action FROM swipes WHERE swiper_id = ?').all(userId);
   const swipedSet = new Set(mySwipes.map((s) => s.target_id));
   const passedSet = new Set(mySwipes.filter((s) => s.action === 'pass').map((s) => s.target_id));
-
-  const matchRows = db
-    .prepare('SELECT * FROM matches WHERE user_a_id = ? OR user_b_id = ?')
-    .all(userId, userId);
   const matchedPartnerSet = new Set(
     matchRows.map((m) => (m.user_a_id === userId ? m.user_b_id : m.user_a_id))
   );
-
-  // Incoming real student likes
-  const incomingLikesRows = db
-    .prepare(
-      `SELECT swiper_id FROM swipes
-       WHERE target_id = ? AND action IN ('like', 'superlike')`
-    )
-    .all(userId);
   const incomingRealLikeSet = new Set(incomingLikesRows.map((r) => r.swiper_id));
 
-  const candidateRows = ENABLE_DEMO_PROFILES
-    ? db.prepare('SELECT * FROM users WHERE id != ?').all(userId)
-    : db.prepare('SELECT * FROM users WHERE id != ? AND is_seed = 0').all(userId);
-
-  const candidates = candidateRows
-    .map(rowToUser)
-    .filter((u) => !blockedSet.has(u.id));
+  const userByIdMap = new Map();
+  const candidates = candidateRows.map(rowToUser).filter((u) => {
+    userByIdMap.set(u.id, u);
+    return !blockedSet.has(u.id);
+  });
 
   const intentFilter = filters.intent || 'all';
   const schoolFilter = filters.school || 'ALL';
@@ -1390,7 +1580,8 @@ export function getBootstrapPayload(userId, filters = {}) {
     .filter((p) => (areaFilter === 'ALL' ? true : p.area === areaFilter))
     .filter((p) => {
       if (!query) return true;
-      const haystack = `${p.name} ${p.major} ${p.schoolName} ${p.area} ${p.bio} ${(p.interests || []).join(' ')}`.toLowerCase();
+      const haystack =
+        `${p.name} ${p.major} ${p.schoolName} ${p.area} ${p.bio} ${(p.interests || []).join(' ')}`.toLowerCase();
       return haystack.includes(query);
     })
     .map((p) => {
@@ -1399,7 +1590,6 @@ export function getBootstrapPayload(userId, filters = {}) {
       return enrichProfileForViewer(user, p, likesMe);
     })
     .sort((a, b) => {
-      // Prioritize real verified students slightly ahead of demo profiles, then compatibility
       if (Boolean(a.isSeed) !== Boolean(b.isSeed)) return a.isSeed ? 1 : -1;
       return b.compatibility - a.compatibility;
     });
@@ -1412,19 +1602,21 @@ export function getBootstrapPayload(userId, filters = {}) {
     })
     .map((p) => enrichProfileForViewer(user, p, true));
 
-  const matches = matchRows
-    .map((m) => {
+  const matchItems = await Promise.all(
+    matchRows.map(async (m) => {
       const partnerId = m.user_a_id === userId ? m.user_b_id : m.user_a_id;
       if (blockedSet.has(partnerId)) return null;
-      const partner = getUserById(partnerId);
+      const partner = userByIdMap.get(partnerId) || (await getUserById(partnerId));
       if (!partner || (!ENABLE_DEMO_PROFILES && partner.isSeed)) return null;
 
-      const lastMsgRow = db
-        .prepare('SELECT * FROM messages WHERE match_id = ? ORDER BY created_at DESC LIMIT 1')
-        .get(m.id);
-      const countRow = db
-        .prepare('SELECT COUNT(*) AS total, SUM(CASE WHEN sender_id != ? AND read_at IS NULL THEN 1 ELSE 0 END) AS unread FROM messages WHERE match_id = ?')
-        .get(userId, m.id);
+      const [lastMsgRow, countRow] = await Promise.all([
+        db.get('SELECT * FROM messages WHERE match_id = ? ORDER BY created_at DESC LIMIT 1', m.id),
+        db.get(
+          'SELECT COUNT(*) AS total, SUM(CASE WHEN sender_id != ? AND read_at IS NULL THEN 1 ELSE 0 END) AS unread FROM messages WHERE match_id = ?',
+          userId,
+          m.id
+        )
+      ]);
 
       const lastMessage = lastMsgRow
         ? {
@@ -1433,14 +1625,14 @@ export function getBootstrapPayload(userId, filters = {}) {
             type: lastMsgRow.type,
             text: lastMsgRow.text,
             invite: safeJsonParse(lastMsgRow.invite_json, undefined),
-            createdAt: lastMsgRow.created_at
+            createdAt: Number(lastMsgRow.created_at)
           }
         : null;
 
       return {
         id: m.id,
         profileId: partner.id,
-        createdAt: m.created_at,
+        createdAt: Number(m.created_at),
         mode: m.mode || partner.intent,
         unreadCount: Number(countRow?.unread || 0),
         profile: enrichProfileForViewer(user, partner, true),
@@ -1448,40 +1640,29 @@ export function getBootstrapPayload(userId, filters = {}) {
         messageCount: Number(countRow?.total || 0)
       };
     })
-    .filter(Boolean)
-    .sort((a, b) => {
-      const ta = a.lastMessage?.createdAt || a.createdAt;
-      const tb = b.lastMessage?.createdAt || b.createdAt;
-      return tb - ta;
-    });
+  );
 
-  const hangoutRows = ENABLE_DEMO_PROFILES
-    ? db
-        .prepare(
-          `SELECT h.*, u.name AS host_name, u.avatar AS host_avatar
-           FROM hangouts h
-           JOIN users u ON u.id = h.host_id
-           ORDER BY h.created_at DESC`
-        )
-        .all()
-    : db
-        .prepare(
-          `SELECT h.*, u.name AS host_name, u.avatar AS host_avatar
-           FROM hangouts h
-           JOIN users u ON u.id = h.host_id
-           WHERE h.is_seed = 0
-           ORDER BY h.created_at DESC`
-        )
-        .all();
+  const matches = matchItems.filter(Boolean).sort((a, b) => {
+    const ta = a.lastMessage?.createdAt || a.createdAt;
+    const tb = b.lastMessage?.createdAt || b.createdAt;
+    return tb - ta;
+  });
+
+  const partMap = new Map();
+  for (const pr of allPartRows) {
+    let list = partMap.get(pr.hangout_id);
+    if (!list) {
+      list = [];
+      partMap.set(pr.hangout_id, list);
+    }
+    list.push(pr.user_id);
+  }
 
   const hangouts = hangoutRows
     .filter((h) => !blockedSet.has(h.host_id))
     .map((h) => {
       const school = getSchoolByCode(h.host_school);
-      const pRows = db
-        .prepare('SELECT user_id FROM hangout_participants WHERE hangout_id = ?')
-        .all(h.id);
-      const participants = pRows.map((r) => r.user_id);
+      const participants = partMap.get(h.id) || [];
       return {
         id: h.id,
         title: h.title,
@@ -1496,7 +1677,7 @@ export function getBootstrapPayload(userId, filters = {}) {
         hostSchoolColor: school.color,
         hostSchoolBg: school.bg,
         hostAvatar: h.host_avatar || '/assets/avatars/me-default.svg',
-        maxSlots: h.max_slots,
+        maxSlots: Number(h.max_slots),
         participants,
         joined: participants.includes(userId),
         isOwner: h.host_id === userId,
@@ -1504,8 +1685,6 @@ export function getBootstrapPayload(userId, filters = {}) {
         description: h.description
       };
     });
-
-  const pubStats = getPublicAuthSummary().stats;
 
   return {
     meta: {
@@ -1516,14 +1695,14 @@ export function getBootstrapPayload(userId, filters = {}) {
       icebreakers: DANANG_ICEBREAKERS
     },
     user,
-    coverPhotos: getPublicCoverPhotos(12),
+    coverPhotos,
     discovery,
     likesYou,
     matches,
     hangouts,
     stats: {
-      totalStudents: pubStats.totalStudents,
-      activeNow: pubStats.activeNow,
+      totalStudents: pubSummary.stats.totalStudents,
+      activeNow: pubSummary.stats.activeNow,
       canRewind: passedSet.size > 0,
       unreadMessages: matches.reduce((sum, m) => sum + (m.unreadCount || 0), 0)
     }
